@@ -1,0 +1,66 @@
+{
+  "name": "DSH Bigfish 六类兼容文案",
+  "createdAt": "2026-11-25T17:52:43.497Z",
+  "source": "https://github.com/gosomea/dsh-bigfish/blob/main/docs/default-dialogue.json",
+  "license": "MIT; see LICENSE",
+  "sourceSha256": "adbc52fbc8de7df7e2e19ebb330c164494fba9b34aa50bffdd96fec9a1b5d0e4",
+  "originalLines": 160,
+  "sourceGroups": {
+    "thinking": [
+      "thinking"
+    ],
+    "working": [
+      "start",
+      "command",
+      "tool"
+    ],
+    "waiting": [
+      "waiting"
+    ],
+    "done": [
+      "complete"
+    ],
+    "error": [
+      "error"
+    ],
+    "chatter": [
+      "idle"
+    ]
+  },
+  "excludedSourceGroups": [
+    "writing",
+    "read",
+    "search",
+    "edit",
+    "test",
+    "web",
+    "parallel",
+    "stopped",
+    "image",
+    "export",
+    "background",
+    "agent"
+  ],
+  "replacements": {
+    "{tool}": "当前工具"
+  },
+  "supportedPlaceholder": "{task}",
+  "retainedOriginalChatterLines": 17,
+  "counts": {
+    "thinking": 8,
+    "working": 24,
+    "waiting": 8,
+    "done": 8,
+    "error": 8,
+    "chatter": 25
+  },
+  "totalActiveLines": 81,
+  "sourceLinesKept": 64,
+  "notes": [
+    "当前宿主仅支持六大文案类别，未激活无法准确判断的读文件、测试、画图、并行等细分场景。",
+    "保留原有通用碎碎念，但去除声称统计键盘敲击次数的句子；程序并不监控键盘。",
+    "原有时段、季节和节日碎碎念继续由宿主提供，不改动其内容或触发频率。",
+    "未修改程序源码、角色、大小、动作、通知或微信聊天设置。"
+  ],
+  "validatedStateSelections": 168
+}

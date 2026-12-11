@@ -1,0 +1,35 @@
+      <section class="panel" id="panel-companion" data-panel="companion" aria-labelledby="companion-title" hidden>
+        <h2 id="companion-title">屏幕陪伴</h2>
+        <p class="lead">让大肥鱼理解前台窗口，用女仆口吻关心你。每次有效观察都说一句；只显示文字，不会替你操作电脑。</p>
+        <div class="card companion-status">
+          <div role="status" aria-live="polite" aria-atomic="true">
+            <h3 id="companion-state">正在读取陪伴状态…</h3>
+            <p class="hint flush" id="companion-reason">读取设置不会截图，也不会调用模型。</p>
+          </div>
+          <div class="actions companion-actions">
+            <button type="button" class="primary" id="companion-start" disabled>开始观察</button>
+            <button type="button" id="companion-stop">尝试暂停观察</button>
+            <button type="button" id="companion-preview" disabled>预览气泡（不截图）</button>
+            <button type="button" id="companion-retry" hidden>重新读取状态</button>
+          </div>
+          <p id="companion-error" role="alert" hidden></p>
+          <p class="hint companion-detail">点击「开始观察」后，前台窗口图片会经本机 CC Switch 转发给当前上游服务商，使用 API 额度。截图只在内存中处理，不保存到文件；普通浏览器或编辑器窗口仍可能包含隐私，请按需添加排除应用。暂停后不再发起采集或上传；已经发出的请求无法撤回。</p>
+        </div>
+        <div class="card">
+          <div class="row"><span class="row-label">发言策略<span class="row-hint">仍遵守冷却、隐私保护和调用上限。</span></span><span>必须说一句，不由模型选择沉默</span></div>
+          <div class="row"><span class="row-label">模型与思考强度<span class="row-hint">不跟随当前编程会话，也不会自动换模型。</span></span><span id="companion-model">Haiku → gpt-6-luna · 轻度 / low</span></div>
+          <div class="row"><span class="row-label">图片兼容性</span><span id="companion-compatibility">正在检查…</span></div>
+          <div class="row"><span class="row-label">屏幕录制权限<span class="row-hint" id="companion-permission-state">正在检查…</span></span><button type="button" id="companion-permission" disabled>申请权限</button></div>
+          <p class="hint">如果没有弹出授权窗口，请到 macOS「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」允许大肥鱼屏幕陪伴或系统显示的对应启动程序，然后刷新本页。授权不会自动开始观察。</p>
+          <p class="hint" id="companion-usage">过去一小时的调用：0 次</p>
+        </div>
+        <form class="card companion-form" id="companion-form">
+          <div class="companion-field"><label for="companion-address">怎样称呼你</label><input type="text" id="companion-address" maxlength="32" required autocomplete="off"></div>
+          <div class="companion-field"><label for="companion-persona">陪伴人设</label><textarea id="companion-persona" maxlength="2000" required rows="5" aria-describedby="companion-persona-hint"></textarea><p class="hint" id="companion-persona-hint">保留大肥鱼的形象和动作，只调整主动搭话的语气。</p></div>
+          <div class="companion-field"><label for="companion-interval">检查间隔</label><input type="number" id="companion-interval" min="60" max="3600" step="1" required aria-describedby="companion-interval-hint">秒<p class="hint" id="companion-interval-hint">60–3600 秒。画面不变也会在冷却结束后请求一句话，可能增加调用量；忙碌、锁屏或离开电脑时仍跳过，不积压补发。</p></div>
+          <div class="companion-field"><label for="companion-cooldown">发言冷却</label><input type="number" id="companion-cooldown" min="60" max="7200" step="1" required aria-describedby="companion-cooldown-hint">秒<p class="hint" id="companion-cooldown-hint">60–7200 秒。与原有碎碎念共享间隔；冷却期间不发送图片。</p></div>
+          <div class="companion-field"><label for="companion-limit">每小时最多调用</label><input type="number" id="companion-limit" min="1" max="60" step="1" required aria-describedby="companion-limit-hint">次<p class="hint" id="companion-limit-hint">1–60 次，默认 12 次。达到上限后等待，不自动重试；实际费用以服务商计费为准。</p></div>
+          <div class="companion-field"><label for="companion-exclusions">额外排除的应用</label><textarea id="companion-exclusions" rows="3" spellcheck="false" autocapitalize="off" placeholder="com.apple.Safari&#10;com.google.Chrome" aria-describedby="companion-exclusions-hint"></textarea><p class="hint" id="companion-exclusions-hint">每行一个应用 Bundle ID，例如上面的浏览器。密码管理器、钥匙串、系统设置和桌宠本身已固定排除，不能在这里取消。</p></div>
+          <div class="actions companion-save"><button type="submit" class="primary" id="companion-save" disabled>保存陪伴设置</button><span class="hint" id="companion-dirty">保存会暂停观察，需要手动重新开始。</span></div>
+        </form>
+      </section>

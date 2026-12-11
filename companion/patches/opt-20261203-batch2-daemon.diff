@@ -1,0 +1,975 @@
+--- a/package/src/core/whisper.js
++++ b/package/src/core/whisper.js
+@@ -201,10 +201,16 @@
+   return (QUOTA_ALERT_LINES[key] ?? '').replace('{percent}', percent)
+ }
+ 
+-export function sayMessage(text, { urgent = false, clip } = {}) {
++export function sayTtlMs(text, { urgent = false } = {}) {
++  const chars = Array.from(String(text ?? '').trim()).length
++  const base = urgent ? ALERT_TTL_MS : SAY_TTL_MS
++  return Math.min(urgent ? 15000 : 14000, base + Math.max(0, chars - 18) * 150)
++}
++
++export function sayMessage(text, { urgent = false, clip, ttlMs } = {}) {
+   return createMessage(CompanionMessageKind.SAY, {
+     message: text,
+-    ttlMs: urgent ? ALERT_TTL_MS : SAY_TTL_MS,
++    ttlMs: ttlMs ?? sayTtlMs(text, { urgent }),
+     urgent,
+     ...(clip ? { clip } : {}),
+   })
+--- a/package/src/daemon/store.js
++++ b/package/src/daemon/store.js
+@@ -44,6 +44,7 @@
+   reducedMotion: false,
+   soundEnabled: true,
+   bubbleMode: 'auto',
++  claudeUsageEnabled: true,
+   bubbleStates: Object.freeze(['SUCCESS', 'ERROR', 'WAITING']),
+   includeSubagents: false,
+   whisperLevel: 'low',
+@@ -91,6 +92,7 @@
+     reducedMotion: raw.reducedMotion === true,
+     soundEnabled: raw.soundEnabled !== false,
+     bubbleMode: oneOf(raw.bubbleMode, ['auto', 'always', 'hidden', 'custom'], d.bubbleMode),
++    claudeUsageEnabled: raw.claudeUsageEnabled !== false,
+     bubbleStates: Array.isArray(raw.bubbleStates)
+       ? raw.bubbleStates.filter((item) => typeof item === 'string').slice(0, 8)
+       : [...d.bubbleStates],
+--- a/package/src/daemon/settings-routes.js
++++ b/package/src/daemon/settings-routes.js
+@@ -18,7 +18,7 @@
+ 
+ // Settings the page may change; everything else stays daemon-owned.
+ export const EDITABLE_SETTINGS = Object.freeze([
+-  'scale', 'bubbleScale', 'activityLevel', 'reducedMotion', 'soundEnabled', 'bubbleMode', 'whisperLevel',
++  'scale', 'bubbleScale', 'activityLevel', 'reducedMotion', 'soundEnabled', 'bubbleMode', 'whisperLevel', 'claudeUsageEnabled',
+   ...PET_MOTION_SETTINGS,
+ ])
+ 
+--- a/package/src/providers/json-hooks.js
++++ b/package/src/providers/json-hooks.js
+@@ -60,8 +60,11 @@
+ }
+ 
+ function readSettings(path) {
+-  if (!existsSync(path)) return {}
+-  const text = readFileSync(path, 'utf8')
++  let text
++  try { text = readFileSync(path, 'utf8') } catch (error) {
++    if (error.code === 'ENOENT') return {}
++    throw error
++  }
+   if (!text.trim()) return {}
+   // Refuse to rewrite a file we cannot parse; overwriting it would lose the
+   // user's configuration.
+@@ -110,21 +113,43 @@
+  * }} options
+  */
+ export function createJsonHooksIntegration({ source, events, settingsPath, layout = 'grouped', timeout, defaults = {} }) {
++  const cache = new Map()
+   return Object.freeze({
+     settingsPath,
+     /** What the settings page shows; never throws. */
+     status(path = settingsPath()) {
++      const cached = cache.get(path)
++      let version
+       try {
+-        return { settingsPath: path, readable: true, installed: hasDafeiyuHooks(readSettings(path)) }
++        const { mtimeMs, size, ctimeMs, dev, ino } = statSync(path)
++        version = `${mtimeMs}:${size}:${ctimeMs}:${dev}:${ino}`
+       } catch (error) {
+-        return { settingsPath: path, readable: false, error: error.message, installed: false }
++        if (error.code !== 'ENOENT') {
++          cache.delete(path)
++          return { settingsPath: path, readable: false, error: error.message, installed: false }
++        }
++        version = 'missing'
+       }
++      if (cached?.version === version) return { ...cached.result }
++      const result = { settingsPath: path, readable: true, installed: false }
++      if (version !== 'missing') {
++        try {
++          result.installed = hasDafeiyuHooks(readSettings(path))
++        } catch (error) {
++          result.readable = false
++          result.error = error.message
++        }
++      }
++      cache.set(path, { version, result })
++      return { ...result }
+     },
+     install(path = settingsPath(), command = hookCommand(source)) {
++      cache.delete(path)
+       writeSettings(path, withDafeiyuHooks({ ...defaults, ...readSettings(path) }, events, command, { layout, timeout }))
+     },
+     /** @returns {boolean} whether anything was removed */
+     uninstall(path = settingsPath()) {
++      cache.delete(path)
+       const current = readSettings(path)
+       if (!hasDafeiyuHooks(current)) return false
+       writeSettings(path, withoutDafeiyuHooks(current))
+--- a/package/bin/dafeiyu-hook.mjs
++++ b/package/bin/dafeiyu-hook.mjs
+@@ -2,10 +2,51 @@
+ // Hook entry for every hooks-based product. It must never slow down or break
+ // the tool that runs it: it forwards a slimmed payload to the pet daemon, starts the daemon when needed,
+ // prints nothing and always exits 0.
+-import { callDaemon, ensureDaemon } from '../src/daemon/client.js'
+-import { eventPayload } from '../src/providers/other/index.js'
+-import { hookArgument, hookSource, sourceArgument } from '../src/providers/registry.js'
++import { readFileSync } from 'node:fs'
++import { request } from 'node:http'
++import { homedir } from 'node:os'
++import { join } from 'node:path'
+ 
++const SOURCES = {
++  claude: () => import('../src/providers/claude/index.js'),
++  codex: () => import('../src/providers/codex/index.js'),
++  cursor: () => import('../src/providers/cursor/index.js'),
++  other: () => import('../src/providers/other/index.js'),
++}
++
++function hookArgument(argv, flag) {
++  const index = argv.indexOf(flag)
++  return index >= 0 ? argv[index + 1] : undefined
++}
++
++// The hot path needs neither daemon startup code nor its settings modules.
++async function postHook(path, body) {
++  const home = process.env.DAFEIYU_HOME || join(homedir(), '.dafeiyu')
++  const runtime = JSON.parse(readFileSync(join(home, 'daemon.json'), 'utf8'))
++  if (!Number.isInteger(runtime?.port) || typeof runtime.token !== 'string') throw new Error('daemon is not running')
++  const payload = Buffer.from(JSON.stringify(body))
++  await new Promise((resolve, reject) => {
++    const req = request({
++      host: '127.0.0.1', port: runtime.port, path, method: 'POST', timeout: 1500,
++      headers: {
++        'x-dafeiyu-token': runtime.token,
++        'content-type': 'application/json',
++        'content-length': payload.length,
++      },
++    }, (res) => {
++      if ((res.statusCode ?? 500) >= 400) {
++        reject(Object.assign(new Error('daemon rejected hook'), { code: 'HTTP' }))
++      }
++      res.on('error', reject)
++      res.on('end', resolve)
++      res.resume()
++    })
++    req.on('timeout', () => req.destroy(new Error('daemon request timed out')))
++    req.on('error', reject)
++    req.end(payload)
++  })
++}
++
+ const MAX_STDIN_BYTES = 4 * 1024 * 1024
+ 
+ async function readStdin() {
+@@ -23,32 +64,34 @@
+ // is then not read at all, so a terminal never waits for input.
+ async function rawPayload(argv) {
+   const event = hookArgument(argv, '--event')
+-  if (event) return eventPayload(event, { cwd: process.cwd(), sessionId: hookArgument(argv, '--session') })
++  if (event) return { hook_event_name: event, cwd: process.cwd(), session_id: hookArgument(argv, '--session') }
+   return JSON.parse(await readStdin())
+ }
+ 
+ async function main() {
+   const argv = process.argv.slice(2)
+-  const sourceId = sourceArgument(argv)
+-  const source = hookSource(sourceId)
+-  if (!source) return
++  const sourceId = hookArgument(argv, '--source')
++  if (!Object.hasOwn(SOURCES, sourceId)) return
+   const route = `/hooks/${sourceId}`
+   let payload
+   try {
+-    payload = source.slim(await rawPayload(argv), { name: hookArgument(argv, '--name') })
++    const raw = await rawPayload(argv)
++    const { default: source } = await SOURCES[sourceId]()
++    payload = source.slim(raw, { name: hookArgument(argv, '--name') })
+   } catch {
+     return
+   }
+   if (!payload?.hook_event_name) return
+   try {
+-    await callDaemon(route, payload)
++    await postHook(route, payload)
+   } catch (error) {
+     if (error?.code === 'HTTP') return
+     // Ending a session should not resurrect a pet nobody is watching.
+     if (payload.hook_event_name === 'SessionEnd') return
+     try {
++      const { ensureDaemon } = await import('../src/daemon/client.js')
+       await ensureDaemon()
+-      await callDaemon(route, payload)
++      await postHook(route, payload)
+     } catch {}
+   }
+ }
+--- a/companion/src/index.js
++++ b/companion/src/index.js
+@@ -5,9 +5,10 @@
+ import { CompanionController } from './companion-controller.js'
+ import { CompanionError, safeCode } from './errors.js'
+ 
+-export function petGate({ hub, bubbleMode, closed = false, providerResumes }) {
++export function petGate({ hub, bubbleMode, closed = false, providerResumes, docked = false, hidden = false }) {
+   if (closed) return 'stopped'
+-  if (bubbleMode === 'hidden') return 'hidden'
++  if (bubbleMode === 'hidden' || hidden) return 'hidden'
++  if (docked) return 'docked'
+   if (!hub?.displayed) return 'no_provider'
+   for (const id of hub.available) {
+     const snapshot = hub.channels.get(id)?.snapshot.get('state')
+--- a/companion/src/vision-client.js
++++ b/companion/src/vision-client.js
+@@ -1,4 +1,3 @@
+-import Anthropic from '@anthropic-ai/sdk'
+ import { readFileSync } from 'node:fs'
+ import { join } from 'node:path'
+ import { homedir } from 'node:os'
+@@ -14,6 +13,8 @@
+ export const COMPATIBILITY_FILE = join(homedir(), '.local/share/dafeiyu-companion/compatibility.json')
+ const REQUEST_TIMEOUT = 30000
+ const NO_LOG = Object.freeze({ debug() {}, info() {}, warn() {}, error() {} })
++let sdkConstructor
++
+ export function gatewaySettings(path = SETTINGS_FILE) {
+   let env
+   try { env = JSON.parse(readFileSync(path, 'utf8')).env } catch { fail('gateway_config') }
+@@ -64,6 +65,13 @@
+   if (typeof text !== 'string' || Buffer.byteLength(text) > 2048) fail('model_output')
+   return text
+ }
++function containsSecretLikeText(text) {
++  if (/https?:\/\//iu.test(text) || /\b(?:sk-|ghp_|github_pat_|AKIA|xox[baprs]-|eyJ[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{8,})/u.test(text)) return true
++  return (text.match(/[a-zA-Z0-9+/=_-]{32,}/gu) ?? []).some((token) => (
++    token.length >= 48 || /^[0-9a-f]+$/iu.test(token) || token.endsWith('=')
++    || (/[a-z]/iu.test(token) && /[0-9]/u.test(token))
++  ))
++}
+ export function validateDecision(raw) {
+   if (typeof raw !== 'string') fail('model_output')
+   const trimmed = raw.trim()
+@@ -72,13 +80,13 @@
+   try { result = JSON.parse(fenced?.[1] ?? trimmed) } catch { fail('model_output') }
+   if (!result || Array.isArray(result) || Object.keys(result).some((k) => !['speak', 'text', 'summary'].includes(k)) || typeof result.speak !== 'boolean' || typeof result.text !== 'string' || typeof result.summary !== 'string') fail('model_output')
+   for (const [text, limit] of [[result.text, 80], [result.summary, 140]]) {
+-    if (Array.from(text).length > limit || /[\u0000-\u001f\u007f]/u.test(text) || /(?:https?:\/\/|(?:sk-|ghp_|github_pat_)[a-zA-Z0-9_-]{12,}|[a-zA-Z0-9_=-]{32,})/u.test(text)) fail('model_output')
++    if (Array.from(text).length > limit || /[\u0000-\u001f\u007f]/u.test(text) || containsSecretLikeText(text)) fail('model_output')
+   }
+   if (result.speak !== true || !result.text.trim()) fail('model_output')
+   return { speak: result.speak, text: result.text.trim(), summary: result.summary.trim() }
+ }
+ export class VisionClient {
+-  constructor({ settingsFile = SETTINGS_FILE, compatibilityFile = COMPATIBILITY_FILE, fetchImpl = fetch, clientFactory = (options) => new Anthropic(options) } = {}) {
++  constructor({ settingsFile = SETTINGS_FILE, compatibilityFile = COMPATIBILITY_FILE, fetchImpl = fetch, clientFactory } = {}) {
+     Object.assign(this, { settingsFile, compatibilityFile, fetchImpl, clientFactory })
+   }
+   verified() { return isCompatible(this.compatibilityFile) }
+@@ -90,12 +98,20 @@
+   async request({ image, system, prompt, signal, connection }) {
+     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+     connection ??= gatewaySettings(this.settingsFile)
+-    const client = this.clientFactory({
++    const options = {
+       ...connection, maxRetries: 0, timeout: REQUEST_TIMEOUT,
+       logLevel: 'off', logger: NO_LOG, openTelemetry: false,
+       webhookKey: null, fetch: boundedGatewayFetch(this.fetchImpl),
+-    })
++    }
+     try {
++      let client
++      if (this.clientFactory) {
++        client = this.clientFactory(options)
++      } else {
++        const Anthropic = await (sdkConstructor ??= import('@anthropic-ai/sdk').then((sdk) => sdk.default))
++        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
++        client = new Anthropic(options)
++      }
+       const response = await client.messages.create({
+         model: MODEL, max_tokens: 1024, output_config: { effort: EFFORT },
+         system,
+--- a/companion/src/errors.js
++++ b/companion/src/errors.js
+@@ -7,6 +7,7 @@
+   agent_busy: '编程工具正在工作、等待确认或显示错误，暂不打扰。',
+   pet_busy: '桌宠正在显示提醒或与你互动，稍后再检查。',
+   hidden: '气泡已隐藏，暂不观察。',
++  docked: '桌宠正停靠在屏幕边缘，暂不打扰。',
+   no_provider: '桌宠尚未处于可显示普通气泡的闲时状态。',
+   cooldown: '发言冷却中，暂不发送图片。',
+   hour_cap: '已达到每小时调用上限，等待额度窗口恢复。',
+--- a/companion/scripts/patch.js
++++ b/companion/scripts/patch.js
+@@ -29,11 +29,42 @@
+ }))
+ let daemon = original['daemon.js']
+ daemon = replace(daemon, "import { loadWhisperLines, WhisperScheduler } from '../core/whisper.js'", "import { loadWhisperLines, sayMessage, WhisperScheduler } from '../core/whisper.js'")
+-daemon = replace(daemon, '  let whisper\n', '  let whisper\n  let companion // Optional, independently installed screen-awareness extension.\n')
+-daemon = replace(daemon, '    onInput: (report) => director.input(report),', '    onInput: (report) => { companion?.controller.interaction(report); director.input(report) },')
+-daemon = replace(daemon, '    persist({ character: id })', '    companion?.controller.stop()\n    persist({ character: id })')
++daemon = replace(daemon, '  let whisper\n', '  let whisper\n  let companion // Optional, independently installed screen-awareness extension.\n  let petHidden = false\n')
++daemon = replace(daemon, '  function onSettingsChange(report) {', `  function onSettingsChange(report) {
++      if (typeof report.hidden === 'boolean') {
++        petHidden = report.hidden
++        companion?.controller.stateChanged()
++      }`)
++daemon = replace(daemon, '    onInput: (report) => director.input(report),', `    onInput: (report) => {
++      companion?.controller.interaction(report)
++      director.input(report)
++      companion?.controller.stateChanged()
++    },`)
++daemon = replace(daemon, '  const director = createPetDirector({ manifest: helper.manifest(), send: (message) => helper.send(message) })', `  const director = createPetDirector({
++    manifest: helper.manifest(),
++    send: (message) => {
++      if (message.kind === CompanionMessageKind.DOCK) companion?.controller.stateChanged()
++      helper.send(message)
++    },
++  })`)
++daemon = replace(daemon, '    persist({ character: id })', '    companion?.controller.stop()\n    petHidden = false\n    persist({ character: id })')
+ daemon = replace(daemon, '  const toPet = (message) => {\n    director.observe(message)', '  const toPet = (message) => {\n    companion?.controller.observeMessage(message)\n    director.observe(message)')
+-daemon = replace(daemon, '    say: toPet,', '    say: (message) => { if (companion?.controller.admitPreset(message) !== false) toPet(message) },')
++daemon = replace(daemon, '    say: toPet,', `    say: (message) => {
++      if (!message.urgent && (petHidden || director.docked)) return
++      if (companion?.controller.admitPreset(message) !== false) toPet(message)
++    },`)
++daemon = replace(daemon, "    enabled: () => !closed && hub.state.available.includes('claude'),", "    enabled: () => !closed && settings.claudeUsageEnabled !== false && hub.state.available.includes('claude'),")
++daemon = replace(daemon, '    onUsage(usage) {', `    onUsage(usage) {
++      // A query that was already running must not restore a disabled footer.
++      if (settings.claudeUsageEnabled === false) return`)
++daemon = replace(daemon, '    if (patch.whisperLevel) whisper.setLevel(patch.whisperLevel)\n    hub.refreshConfig()', `    if (patch.whisperLevel) whisper.setLevel(patch.whisperLevel)
++    if (patch.claudeUsageEnabled === true) usagePoller.start()
++    if (patch.claudeUsageEnabled === false) {
++      claudeUsage = undefined
++      // Update the cached balance even if Claude is not currently displayed.
++      hub.receive('claude', createMessage(CompanionMessageKind.BALANCE, { status: 'disabled', balances: [], summary: '' }))
++    }
++    hub.refreshConfig()`)
+ daemon = replace(daemon, '    for (const message of messages) hub.receive(sourceId, message)', `    for (const message of messages) {
+       hub.receive(sourceId, message)
+       companion?.observeProvider(sourceId, message, hub.channels.get(sourceId)?.snapshot.get(CompanionMessageKind.STATE))
+@@ -51,7 +82,7 @@
+     companion = extension.createCompanionExtension({
+       home: paths.home,
+       say: (text) => toPet(sayMessage(text, { clip: 'say_screen' })),
+-      gate: () => extension.petGate({ hub, bubbleMode: settings.bubbleMode, closed, providerResumes: companion?.providerResumes }),
++      gate: () => extension.petGate({ hub, bubbleMode: settings.bubbleMode, closed, providerResumes: companion?.providerResumes, docked: Boolean(director.docked), hidden: petHidden }),
+     })
+   } catch {
+     logger.warn?.('dafeiyu screen companion unavailable; original pet remains active')
+@@ -75,6 +106,12 @@
+ script = replace(script, '  for (const panel of document.querySelectorAll(\'[data-panel]\')) panel.hidden = panel.dataset.panel !== section\n', `  for (const panel of document.querySelectorAll('[data-panel]')) panel.hidden = panel.dataset.panel !== section
+   if (token && section === 'companion') void refreshCompanion()
+ `)
++script = replace(script, "      ['气泡与提示', [", `      ['气泡与提示', [
++        { key: 'claudeUsageEnabled', label: '自动查询 Claude 订阅额度', hint: '定时调用 claude -p /usage 获取会话和本周额度；使用第三方中转网关时建议关闭。', type: 'switch' },`)
++script = replace(script, '  refreshTimer = setInterval(refresh, 5000)', '  refreshTimer = setInterval(() => { if (!document.hidden) void refresh() }, 5000)')
++script = replace(script, "if (!token) document.body.classList.add('offline')", `document.addEventListener?.('visibilitychange', () => { if (!document.hidden && token) void refresh() })
++
++if (!token) document.body.classList.add('offline')`)
+ // Run the initial selection after the companion state and controls are initialized.
+ script = replace(script, '\nselectSection(section)\n', '\n')
+ script = replace(script, '// Closing, reloading or freezing the page into the back/forward cache all end', `${readFileSync(join(root, 'ui/companion.js'), 'utf8')}\nselectSection(section)\n\n// Closing, reloading or freezing the page into the back/forward cache all end`)
+--- a/companion/tests/daemon-fixture.js
++++ b/companion/tests/daemon-fixture.js
+@@ -1,4 +1,4 @@
+-import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
++import { readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+ import { tmpdir } from 'node:os'
+ import { join, resolve } from 'node:path'
+ import { fileURLToPath, pathToFileURL } from 'node:url'
+@@ -6,10 +6,17 @@
+ import { instances } from './fixture-extension.js'
+ const root = resolve(fileURLToPath(new URL('..', import.meta.url)))
+ const pkg = '/Users/hacker/.local/lib/node_modules/agent-dafeiyu'
+-export async function daemonFixture({ missing = false } = {}) {
++export async function daemonFixture({ missing = false, settings = {}, usageTimings,
++  queryUsage = async () => ({ status: 'disabled', session: {}, weekly: {} }),
++} = {}) {
+   const home = mkdtempSync(join(tmpdir(), 'companion-daemon-'))
+   const paths = Object.fromEntries([['home', home], ...['config', 'runtime', 'lock', 'log'].map((k) => [k, join(home, `${k}.json`)])])
+-  writeAtomic(paths.config, { character: 'whale', whisperLevel: 'off', bubbleText: { chatter: ['这一句是原有的自定义文案'] } })
++  writeAtomic(paths.config, { character: 'whale', whisperLevel: 'off', bubbleText: { chatter: ['这一句是原有的自定义文案'] }, ...settings })
++  const petsRoot = join(home, 'pets')
++  const pet = join(petsRoot, 'fixture')
++  mkdirSync(pet, { recursive: true })
++  writeAtomic(join(pet, 'pet.json'), { displayName: 'Fixture' })
++  writeFileSync(join(pet, 'spritesheet.webp'), 'not rendered by the fake helper')
+   let source = readFileSync(join(root, 'build/integration/daemon.js'), 'utf8')
+   source = source.replace(/from '(\.\.?\/[^']+)'/gu, (_whole, relative) => `from '${pathToFileURL(resolve(pkg, 'src/daemon', relative)).href}'`)
+   source = source.replace(pathToFileURL(join(root, 'src/index.js')).href, new URL(missing ? './missing-extension.js' : './fixture-extension.js', import.meta.url).href)
+@@ -19,9 +26,9 @@
+   let helperOptions
+   const count = instances.length
+   const daemon = await startDaemon({
+-    paths, queryUsage: async () => ({ status: 'disabled', session: {}, weekly: {} }),
++    paths, queryUsage, usageTimings, petsRoot,
+     logger: { info() {}, warn: (line) => warnings.push(line), error: () => warnings.push('internal daemon error') },
+-    sourcePaths: { claude: join(home, 'unused-claude-settings.json'), codex: join(home, 'unused-codex-config.toml') },
++    sourcePaths: { claude: join(home, 'unused-claude-settings.json'), codex: join(home, 'unused-codex-hooks.json'), cursor: join(home, 'unused-cursor-hooks.json') },
+     createHelper: (options) => {
+       helperOptions = options
+       return { start() {}, send: (message) => messages.push(message), stop() {}, whenExited: () => Promise.resolve() }
+--- a/companion/tests/integration.test.js
++++ b/companion/tests/integration.test.js
+@@ -1,7 +1,7 @@
+ import test from 'node:test'
+ import assert from 'node:assert/strict'
+ import { readFileSync } from 'node:fs'
+-import { runInNewContext } from 'node:vm'
++import { createContext, runInContext, runInNewContext } from 'node:vm'
+ import { createMessage } from '/Users/hacker/.local/lib/node_modules/agent-dafeiyu/src/core/protocol.js'
+ import { daemonFixture } from './daemon-fixture.js'
+ import { petGate } from '../src/index.js'
+@@ -12,6 +12,9 @@
+   hub.channels.get('codex').snapshot.get('state').state = 'IDLE'
+   assert.equal(petGate({ hub, bubbleMode: 'auto' }), null)
+   assert.equal(petGate({ hub, bubbleMode: 'hidden' }), 'hidden')
++  assert.equal(petGate({ hub, docked: true }), 'docked')
++  assert.equal(petGate({ hub, hidden: true, docked: true }), 'hidden')
++  assert.equal(petGate({ hub, hidden: true, docked: true, closed: true }), 'stopped')
+   assert.equal(petGate({ hub: null, bubbleMode: 'auto' }), 'no_provider')
+ })
+ test('real daemon/socket/auth and toPet chain with fake images/models only', async (t) => {
+@@ -181,3 +184,135 @@
+   await new Promise(setImmediate)
+   assert.equal(requests.length, 6, 'a direct authenticated companion tab load refreshes once')
+ })
++
++test('native hide and dock reports block captures and presets, but not urgent quota alerts', async (t) => {
++  const f = await daemonFixture(); t.after(() => f.close())
++  f.daemon.hub.setAvailable(['claude'])
++  await f.request('/providers/claude/messages', { messages: [createMessage('state', { state: 'IDLE' })] })
++  const { controller, trace, advance } = f.extension
++  const helper = f.helperOptions()
++  const says = () => f.messages.filter((message) => message.kind === 'say')
++  f.daemon.whisper.lines = { generic: ['这一句是原有的自定义文案'] }
++  await f.request('/companion/start', { confirm: true })
++  helper.onSettingsChange({ hidden: true, request: 'whisper' })
++  await controller.check()
++  assert.equal(controller.status().reason, 'hidden')
++  assert.equal(trace.captures, 0)
++  assert.equal(says().length, 0)
++  f.daemon.whisper.alertQuota({}, { session: { percent: 80 } })
++  assert.equal(says().at(-1).urgent, true)
++
++  helper.onSettingsChange({ hidden: false })
++  helper.onInput({ type: 'drag-end', edge: 'left' })
++  advance(600000)
++  await controller.check()
++  assert.equal(controller.status().reason, 'docked')
++  assert.equal(trace.captures, 0)
++  assert.ok(f.messages.some((message) => message.kind === 'dock' && message.edge === 'left'))
++  // Presets stay suppressed even with screen observation stopped.
++  await f.request('/companion/stop', {})
++  helper.onSettingsChange({ request: 'whisper' })
++  assert.equal(says().length, 1)
++  f.daemon.whisper.alertQuota({}, { weekly: { percent: 95 } })
++  assert.equal(says().length, 2)
++  assert.equal(says().at(-1).urgent, true)
++  helper.onInput({ type: 'drag-start' })
++  helper.onInput({ type: 'drag-end' })
++  assert.ok(f.messages.some((message) => message.kind === 'dock' && message.edge === null))
++  helper.onSettingsChange({ request: 'whisper' })
++  assert.equal(says().length, 3)
++  assert.equal(says().at(-1).urgent, false)
++
++  helper.onSettingsChange({ hidden: true })
++  assert.equal((await f.request('/character', { id: 'codex:fixture' })).status, 200)
++  assert.notEqual(f.helperOptions(), helper)
++  assert.equal(controller.status().running, false)
++  f.helperOptions().onSettingsChange({ request: 'whisper' })
++  assert.equal(says().length, 4, 'the restarted character is visible again')
++  advance(600000)
++  await f.request('/companion/start', { confirm: true })
++  await controller.check()
++  assert.equal(trace.captures, 1)
++  assert.equal(trace.models, 1)
++})
++
++test('docking aborts a pending capture and hiding aborts a pending model decision', async (t) => {
++  const f = await daemonFixture(); t.after(() => f.close())
++  f.daemon.hub.setAvailable(['claude'])
++  await f.request('/providers/claude/messages', { messages: [createMessage('state', { state: 'IDLE' })] })
++  const { controller, trace, advance } = f.extension
++  const helper = f.helperOptions()
++  await f.request('/companion/start', { confirm: true })
++  const capture = controller.capture.capture
++  let finishCapture
++  let captureSignal
++  controller.capture.capture = (_config, signal) => {
++    captureSignal = signal
++    return new Promise((resolve) => { finishCapture = resolve })
++  }
++  const checkingCapture = controller.check()
++  await new Promise(setImmediate)
++  assert.ok(captureSignal)
++  helper.onInput({ type: 'drag-end', edge: 'right' })
++  assert.equal(captureSignal.aborted, true)
++  assert.equal(controller.status().reason, 'docked')
++  finishCapture(await capture())
++  await checkingCapture
++  assert.equal(trace.models, 0)
++  controller.capture.capture = capture
++  helper.onInput({ type: 'drag-start' })
++  helper.onInput({ type: 'drag-end' })
++  advance(10000)
++  let finishModel
++  let modelSignal
++  controller.vision.decide = ({ signal }) => {
++    modelSignal = signal
++    return new Promise((resolve) => { finishModel = resolve })
++  }
++  const checkingModel = controller.check()
++  await new Promise(setImmediate)
++  assert.ok(modelSignal)
++  helper.onSettingsChange({ hidden: true })
++  assert.equal(modelSignal.aborted, true)
++  finishModel({ speak: true, text: 'An obsolete fixture reply', summary: 'fixture' })
++  await checkingModel
++  assert.equal(controller.status().reason, 'hidden')
++  assert.ok(f.messages.every((message) => message.kind !== 'say'))
++})
++
++test('staged settings skips hidden browser polls and immediately refreshes on visibility', async () => {
++  const source = readFileSync(new URL('../build/integration/settings.js', import.meta.url), 'utf8')
++  const requests = []
++  const listeners = new Map()
++  const element = { addEventListener() {} }
++  let tick
++  const document = {
++    hidden: false,
++    body: { classList: { add() {}, remove() {} } },
++    querySelectorAll: () => [], getElementById: () => element,
++    addEventListener: (event, listener) => listeners.set(event, listener),
++  }
++  const page = {
++    document, AbortSignal, window: { addEventListener() {} },
++    location: { hash: '#fixture-token', search: '', pathname: '/settings' },
++    history: { replaceState() {} },
++    setInterval(callback, delay) { assert.equal(delay, 5000); tick = callback },
++    async fetch(path) { requests.push(path); return { ok: false } },
++  }
++  const polls = () => requests.filter((path) => path === '/config').length
++  const visibility = () => listeners.get('visibilitychange')()
++  const context = createContext(page)
++  runInContext(source, context)
++  assert.equal(polls(), 1)
++  document.hidden = true
++  tick(); tick(); visibility()
++  assert.equal(polls(), 1)
++  await page.refresh()
++  assert.equal(polls(), 2, 'explicit refreshes are not gated')
++  document.hidden = false
++  visibility()
++  assert.equal(polls(), 3)
++  tick()
++  assert.equal(polls(), 4)
++  assert.equal(runInContext("PET_TABS[0].groups[1][1].find(({ key }) => key === 'claudeUsageEnabled').type", context), 'switch')
++})
+--- a/companion/tests/validation.test.js
++++ b/companion/tests/validation.test.js
+@@ -168,3 +168,28 @@
+   assert.deepEqual(result, decision)
+   assert.equal(reads, 1)
+ })
++
++test('filter secret shapes in both decision fields without rejecting ordinary code identifiers', () => {
++  const decision = { speak: true, text: '主人，休息一下吧。', summary: '阅读代码' }
++  const blocked = [
++    'http://example.test', 'HTTPS://example.test',
++    'sk-fixture', 'ghp_fixture', 'github_pat_fixture', 'AKIAFIXTURE',
++    ...Array.from('baprs', (kind) => `xox${kind}-fixture`),
++    'eyJfixtureHeader.fixturePayload',
++    '0123456789abcdef'.repeat(2), 'abcdef'.repeat(6),
++    'FixtureMixedTextWithOneDigitAtEnd1', 'Z'.repeat(31) + '=', 'Z'.repeat(48),
++  ]
++  const allowed = [
++    'dafeiyu-companion-settings-panel', 'CompanionControllerStateSnapshot',
++    'companion_controller_state_snapshot', 'Z'.repeat(47),
++  ]
++  for (const key of ['text', 'summary']) {
++    for (const token of blocked) {
++      assert.throws(() => validateDecision(JSON.stringify({ ...decision, [key]: `示例：${token}` })), { code: 'model_output' }, key)
++    }
++    for (const token of allowed) {
++      const input = { ...decision, [key]: `正在查看 ${token}` }
++      assert.deepEqual(validateDecision(JSON.stringify(input)), input)
++    }
++  }
++})
+--- /dev/null
++++ b/companion/tests/batch2-optimizations.test.js
+@@ -0,0 +1,242 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import fs, { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
++import { syncBuiltinESMExports } from 'node:module'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { execFile, execFileSync } from 'node:child_process'
++import { createServer } from 'node:http'
++import { once } from 'node:events'
++import { sayMessage, sayTtlMs } from '/Users/hacker/.local/lib/node_modules/agent-dafeiyu/src/core/whisper.js'
++import { DEFAULT_SETTINGS, sanitizeSettings } from '/Users/hacker/.local/lib/node_modules/agent-dafeiyu/src/daemon/store.js'
++import { createJsonHooksIntegration } from '/Users/hacker/.local/lib/node_modules/agent-dafeiyu/src/providers/json-hooks.js'
++import { daemonFixture } from './daemon-fixture.js'
++
++function temp(t) {
++  const dir = mkdtempSync(join(tmpdir(), 'companion-batch2-'))
++  t.after(() => rmSync(dir, { recursive: true, force: true }))
++  return dir
++}
++
++test('SAY TTL scales by trimmed Unicode code points, with separate caps and an explicit override', () => {
++  assert.equal(sayTtlMs(), 6000)
++  assert.equal(sayTtlMs(`  ${'𠮷'.repeat(18)}  `), 6000)
++  assert.equal(sayTtlMs('𠮷'.repeat(19)), 6150)
++  assert.equal(sayTtlMs('字'.repeat(80)), 14000)
++  assert.equal(sayTtlMs('短句', { urgent: true }), 8000)
++  assert.equal(sayTtlMs('𠮷'.repeat(19), { urgent: true }), 8150)
++  assert.equal(sayTtlMs('字'.repeat(80), { urgent: true }), 15000)
++  assert.equal(sayMessage('字'.repeat(80)).ttlMs, 14000)
++  assert.equal(sayMessage('字'.repeat(80), { urgent: true }).ttlMs, 15000)
++  assert.equal(sayMessage('短句', { urgent: true, ttlMs: 3456, clip: 'say_screen' }).ttlMs, 3456)
++})
++
++test('Claude usage defaults on; only literal false opts out', () => {
++  assert.equal(DEFAULT_SETTINGS.claudeUsageEnabled, true)
++  for (const value of [undefined, null, 0, 'false', true]) {
++    assert.equal(sanitizeSettings({ claudeUsageEnabled: value }).claudeUsageEnabled, true)
++  }
++  assert.equal(sanitizeSettings({ claudeUsageEnabled: false }).claudeUsageEnabled, false)
++})
++
++test('real settings route persists Claude usage opt-out, clears the footer and pauses/resumes polls', async (t) => {
++  t.mock.timers.enable({ apis: ['setTimeout'] })
++  const usage = { session: { percent: 20 }, weekly: { percent: 10 } }
++  let calls = 0
++  let finishPending
++  const f = await daemonFixture({
++    settings: { claudeUsageEnabled: false },
++    usageTimings: { pollMs: 100, afterTurnMs: 10 },
++    queryUsage: () => {
++      if (++calls === 2) return new Promise((resolve) => { finishPending = resolve })
++      return Promise.resolve(usage)
++    },
++  })
++  t.after(() => f.close())
++  const tick = async (ms) => { t.mock.timers.tick(ms); await new Promise(setImmediate) }
++  const config = async () => (await f.request('/config')).json()
++  const toggle = async (value) => {
++    const response = await f.request('/config', { patch: { claudeUsageEnabled: value } })
++    assert.equal(response.status, 200)
++    const data = await response.json()
++    assert.equal(data.settings.claudeUsageEnabled, value)
++    assert.equal(JSON.parse(readFileSync(join(f.home, 'config.json'), 'utf8')).claudeUsageEnabled, value)
++    return data
++  }
++  const claude = (config) => config.sources.find(({ id }) => id === 'claude')
++  const balance = () => f.messages.filter(({ kind }) => kind === 'balance').at(-1)
++  const stop = () => f.request('/hooks/claude', { hook_event_name: 'Stop', session_id: 'usage-fixture' })
++  await stop()
++  assert.equal((await config()).settings.claudeUsageEnabled, false)
++  await tick(100)
++  assert.equal(calls, 0)
++  await toggle(true)
++  await tick(1)
++  assert.equal(calls, 1)
++  assert.deepEqual(claude(await config()).usage, usage)
++  assert.equal(balance().status, 'ready')
++  await tick(100)
++  assert.equal(calls, 2)
++  assert.equal(claude(await toggle(false)).usage, null)
++  assert.equal(balance().status, 'disabled')
++  assert.equal(balance().summary, '')
++  finishPending({ session: { percent: 99 }, weekly: { percent: 99 } })
++  await new Promise(setImmediate)
++  assert.equal(claude(await config()).usage, null)
++  assert.equal(balance().status, 'disabled', 'late poll must not restore the footer')
++  assert.ok(f.messages.every(({ urgent }) => urgent !== true))
++  await stop()
++  await tick(100)
++  assert.equal(calls, 2)
++  await toggle(true)
++  await tick(1)
++  assert.equal(calls, 3)
++  assert.equal(balance().status, 'ready')
++})
++
++test('hook status re-stats, but does not re-read or parse unchanged settings', (t) => {
++  const path = join(temp(t), 'hooks.json')
++  const integration = createJsonHooksIntegration({ source: 'fixture', events: ['Stop'], settingsPath: () => path })
++  const read = fs.readFileSync
++  const stat = fs.statSync
++  let reads = 0
++  let stats = 0
++  t.mock.method(fs, 'readFileSync', (file, ...args) => { if (file === path) reads++; return read(file, ...args) })
++  t.mock.method(fs, 'statSync', (file, ...args) => { if (file === path) stats++; return stat(file, ...args) })
++  syncBuiltinESMExports()
++  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
++  assert.equal(integration.status().installed, false)
++  assert.equal(integration.status().readable, true)
++  assert.equal(reads, 0)
++  assert.equal(stats, 2)
++  const hooked = JSON.stringify({ hooks: { Stop: [{ command: 'dafeiyu-hook' }] } })
++  const unhooked = hooked.replace('dafeiyu', 'another')
++  writeFileSync(path, hooked)
++  const date = new Date('2020-01-01T00:00:00Z')
++  utimesSync(path, date, date)
++  const status = integration.status()
++  assert.equal(status.installed, true)
++  status.installed = false
++  assert.equal(integration.status().installed, true)
++  assert.equal(reads, 1)
++  writeFileSync(path, unhooked)
++  utimesSync(path, date, date)
++  assert.equal(integration.status().installed, false, 'same size and mtime, different ctime')
++  assert.equal(reads, 2)
++  writeFileSync(path, '{invalid JSON')
++  assert.equal(integration.status().readable, false)
++  assert.equal(integration.status().readable, false)
++  assert.equal(reads, 3)
++  rmSync(path)
++  assert.equal(integration.status().readable, true)
++  assert.equal(integration.status().installed, false)
++  assert.equal(reads, 3)
++  integration.install()
++  assert.equal(integration.status().installed, true)
++  assert.equal(integration.uninstall(), true)
++  assert.equal(integration.status().installed, false)
++})
++
++test('companion and injected vision factory never load the SDK; the default loads it once on demand', () => {
++  const code = `
++    import assert from 'node:assert/strict'
++    import { registerHooks } from 'node:module'
++    let sdkImports = 0
++    const client = 'export default class { messages = { create: async () => ({ stop_reason: "end_turn", content: [{ type: "text", text: "mocked" }] }) } }'
++    registerHooks({ resolve(specifier, context, next) {
++      if (specifier !== '@anthropic-ai/sdk') return next(specifier, context)
++      sdkImports++
++      return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(client) }
++    } })
++    await import(${JSON.stringify(new URL('../src/index.js', import.meta.url).href)})
++    const { VisionClient } = await import(${JSON.stringify(new URL('../src/vision-client.js', import.meta.url).href)})
++    const request = { image: 'fixture', system: '', prompt: '', connection: {} }
++    const defaultClient = new VisionClient()
++    assert.equal(sdkImports, 0)
++    const injected = new VisionClient({ clientFactory: () => ({ messages: { create: async () => ({ stop_reason: 'end_turn', content: [{ type: 'text', text: 'injected' }] }) } }) })
++    assert.equal(await injected.request(request), 'injected')
++    assert.equal(sdkImports, 0)
++    assert.deepEqual(await Promise.all([defaultClient.request(request), new VisionClient().request(request)]), ['mocked', 'mocked'])
++    assert.equal(sdkImports, 1)
++  `
++  execFileSync(process.execPath, ['--input-type=module', '-e', code], { timeout: 5000 })
++})
++
++test('hook CLI sends slim payloads, loads only its provider and uses startup only on cold hooks', { timeout: 10000 }, async (t) => {
++  const home = temp(t)
++  const runtimePath = join(home, 'daemon.json')
++  const tracePath = join(home, 'imports.txt')
++  const requests = []
++  let statusCode = 200
++  const server = createServer(async (req, res) => {
++    const chunks = []
++    for await (const chunk of req) chunks.push(chunk)
++    requests.push({ method: req.method, path: req.url, token: req.headers['x-dafeiyu-token'], payload: JSON.parse(Buffer.concat(chunks)) })
++    res.writeHead(statusCode).end('{}')
++  })
++  server.listen(0, '127.0.0.1')
++  await once(server, 'listening')
++  t.after(() => new Promise((resolve) => server.close(resolve)))
++  const runtime = JSON.stringify({ port: server.address().port, token: 'loopback-fixture-only' })
++  writeFileSync(runtimePath, runtime)
++  const stub = `import { writeFileSync } from 'node:fs'; export const ensureDaemon = () => writeFileSync(${JSON.stringify(runtimePath)}, ${JSON.stringify(runtime)})`
++  const loader = `
++    import { appendFileSync } from 'node:fs'
++    import { registerHooks } from 'node:module'
++    registerHooks({ resolve(specifier, context, next) {
++      if (/^\\.\\.\\/src\\/(?:providers\\/(?:\\w+\\/index|registry)\\.js|daemon\\/client\\.js)$/.test(specifier)) {
++        appendFileSync(${JSON.stringify(tracePath)}, specifier + '\\n')
++      }
++      if (specifier === '../src/daemon/client.js') return { shortCircuit: true, url: ${JSON.stringify('data:text/javascript,' + encodeURIComponent(stub))} }
++      return next(specifier, context)
++    } })
++  `
++  const hook = '/Users/hacker/.local/lib/node_modules/agent-dafeiyu/bin/dafeiyu-hook.mjs'
++  async function run(args, input = '') {
++    writeFileSync(tracePath, '')
++    await new Promise((resolve, reject) => {
++      const child = execFile(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(loader), hook, ...args], {
++        env: { ...process.env, DAFEIYU_HOME: home }, cwd: home, timeout: 3000,
++      }, (error, stdout, stderr) => {
++        if (error) { reject(error); return }
++        try { assert.equal(stdout, ''); assert.equal(stderr, ''); resolve() } catch (err) { reject(err) }
++      })
++      child.stdin.on('error', (error) => { if (!['EPIPE', 'ECONNRESET'].includes(error.code)) reject(error) })
++      child.stdin.end(input)
++    })
++    return readFileSync(tracePath, 'utf8').trim().split('\n').filter(Boolean)
++  }
++  const claude = '../src/providers/claude/index.js'
++  const daemon = '../src/daemon/client.js'
++  const event = JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'fixture-session', tool_name: 'Read', tool_input: { private: 'do-not-forward' } })
++  assert.deepEqual(await run(['--source', 'claude'], event), [claude])
++  assert.equal(requests[0].path, '/hooks/claude')
++  assert.equal(requests[0].method, 'POST')
++  assert.equal(requests[0].token, 'loopback-fixture-only')
++  assert.equal(requests[0].payload.session_id, 'fixture-session')
++  assert.equal(requests[0].payload.tool_name, 'Read')
++  assert.equal(requests[0].payload.tool_input, undefined)
++  assert.deepEqual(await run(['--source', 'other', '--event', 'start', '--session', 'manual-session', '--name', 'gemini'], 'not JSON'), ['../src/providers/other/index.js'])
++  assert.equal(requests.at(-1).path, '/hooks/other')
++  assert.equal(requests.at(-1).payload.hook_event_name, 'UserPromptSubmit')
++  assert.equal(requests.at(-1).payload.session_id, 'manual-session')
++  assert.equal(requests.at(-1).payload.agent, 'gemini')
++  for (const [source, event] of [['cursor', 'postToolUse'], ['codex', 'PreToolUse']]) {
++    assert.deepEqual(await run(['--source', source, '--event', event]), [`../src/providers/${source}/index.js`])
++    assert.equal(requests.at(-1).path, `/hooks/${source}`)
++  }
++  statusCode = 401
++  assert.deepEqual(await run(['--source', 'claude'], event), [claude])
++  assert.equal(requests.length, 5, 'HTTP failure does not spawn/retry')
++  assert.deepEqual(await run(['--source', '__proto__'], event), [])
++  assert.deepEqual(await run(['--source', 'claude'], '{malformed'), [])
++  const oversized = JSON.stringify({ hook_event_name: 'PreToolUse', pad: 'x'.repeat(4 * 1024 * 1024) })
++  assert.deepEqual(await run(['--source', 'claude'], oversized), [])
++  assert.equal(requests.length, 5)
++  statusCode = 200
++  rmSync(runtimePath)
++  assert.deepEqual(await run(['--source', 'claude', '--event', 'SessionEnd']), [claude])
++  assert.equal(requests.length, 5)
++  assert.deepEqual(await run(['--source', 'claude'], event), [claude, daemon])
++  assert.equal(requests.length, 6, 'a cold non-ending hook ensures the daemon and retries')
++})
+--- a/staged/daemon.js
++++ b/staged/daemon.js
+@@ -155,12 +155,17 @@
+   let hub
+   let whisper
+   let companion // Optional, independently installed screen-awareness extension.
++  let petHidden = false
+   let claudeUsage
+   const whisperLines = () => (settings.bubbleText.chatter
+     ? { ...loadWhisperLines(paths.home), generic: settings.bubbleText.chatter }
+     : loadWhisperLines(paths.home))
+ 
+   function onSettingsChange(report) {
++      if (typeof report.hidden === 'boolean') {
++        petHidden = report.hidden
++        companion?.controller.stateChanged()
++      }
+       const patch = {}
+       if (Number.isFinite(report.scale)) patch.scale = report.scale
+       if (Number.isFinite(report.bubbleScale)) patch.bubbleScale = report.bubbleScale
+@@ -186,7 +191,11 @@
+     home: paths.home,
+     petsRoot,
+     onSettingsChange,
+-    onInput: (report) => { companion?.controller.interaction(report); director.input(report) },
++    onInput: (report) => {
++      companion?.controller.interaction(report)
++      director.input(report)
++      companion?.controller.stateChanged()
++    },
+     onPass: (report) => director.passEnded(report.clip),
+     onClosed(report) {
+       // Character changes shut down the old helper with reason="host" before
+@@ -209,6 +218,7 @@
+     // user on a fallback.
+     if (!helper.canLoad(id)) return false
+     companion?.controller.stop()
++    petHidden = false
+     persist({ character: id })
+     const restarting = helper.restart()
+     director.setManifest(helper.manifest())
+@@ -222,7 +232,13 @@
+     return true
+   }
+   // Decides every animation; the helper only renders what it is told.
+-  const director = createPetDirector({ manifest: helper.manifest(), send: (message) => helper.send(message) })
++  const director = createPetDirector({
++    manifest: helper.manifest(),
++    send: (message) => {
++      if (message.kind === CompanionMessageKind.DOCK) companion?.controller.stateChanged()
++      helper.send(message)
++    },
++  })
+   const toPet = (message) => {
+     companion?.controller.observeMessage(message)
+     director.observe(message)
+@@ -231,7 +247,10 @@
+   whisper = new WhisperScheduler({
+     level: settings.whisperLevel,
+     lines: whisperLines(),
+-    say: (message) => { if (companion?.controller.admitPreset(message) !== false) toPet(message) },
++    say: (message) => {
++      if (!message.urgent && (petHidden || director.docked)) return
++      if (companion?.controller.admitPreset(message) !== false) toPet(message)
++    },
+     activeProvider: () => hub.displayed,
+     usage: () => (hub.displayed === 'claude' ? claudeUsage : undefined),
+   })
+@@ -277,8 +296,10 @@
+ 
+   const usagePoller = createUsagePoller({
+     query: queryUsage,
+-    enabled: () => !closed && hub.state.available.includes('claude'),
++    enabled: () => !closed && settings.claudeUsageEnabled !== false && hub.state.available.includes('claude'),
+     onUsage(usage) {
++      // A query that was already running must not restore a disabled footer.
++      if (settings.claudeUsageEnabled === false) return
+       if (hub.displayed === 'claude') whisper.alertQuota(claudeUsage, usage)
+       claudeUsage = usage
+       hub.receive('claude', usageMessage(usage))
+@@ -375,6 +396,12 @@
+   const applySettings = (patch) => {
+     persist(patch)
+     if (patch.whisperLevel) whisper.setLevel(patch.whisperLevel)
++    if (patch.claudeUsageEnabled === true) usagePoller.start()
++    if (patch.claudeUsageEnabled === false) {
++      claudeUsage = undefined
++      // Update the cached balance even if Claude is not currently displayed.
++      hub.receive('claude', createMessage(CompanionMessageKind.BALANCE, { status: 'disabled', balances: [], summary: '' }))
++    }
+     hub.refreshConfig()
+   }
+ 
+@@ -384,7 +411,7 @@
+     companion = extension.createCompanionExtension({
+       home: paths.home,
+       say: (text) => toPet(sayMessage(text, { clip: 'say_screen' })),
+-      gate: () => extension.petGate({ hub, bubbleMode: settings.bubbleMode, closed, providerResumes: companion?.providerResumes }),
++      gate: () => extension.petGate({ hub, bubbleMode: settings.bubbleMode, closed, providerResumes: companion?.providerResumes, docked: Boolean(director.docked), hidden: petHidden }),
+     })
+   } catch {
+     logger.warn?.('dafeiyu screen companion unavailable; original pet remains active')
+--- a/staged/settings.js
++++ b/staged/settings.js
+@@ -401,6 +401,7 @@
+         { key: 'petOpacity', label: '不透明度', hint: '桌宠的整体透明度；100% 为完全不透明。', type: 'range', min: 10, max: 100, step: 5, format: percent },
+       ]],
+       ['气泡与提示', [
++        { key: 'claudeUsageEnabled', label: '自动查询 Claude 订阅额度', hint: '定时调用 claude -p /usage 获取会话和本周额度；使用第三方中转网关时建议关闭。', type: 'switch' },
+         { key: 'bubbleMode', label: '气泡显示', type: 'segmented', options: () => [['auto', '自动'], ['always', '常驻'], ['custom', '仅提醒'], ['hidden', '隐藏']] },
+         { key: 'whisperLevel', label: '碎碎念', type: 'segmented', options: () => [['off', '关闭'], ['low', '偶尔'], ['high', '话多']] },
+         { key: 'soundEnabled', label: '完成／出错提示音', type: 'switch' },
+@@ -809,10 +810,12 @@
+   releasePreviews()
+ })
+ 
++document.addEventListener?.('visibilitychange', () => { if (!document.hidden && token) void refresh() })
++
+ if (!token) document.body.classList.add('offline')
+ else {
+   refresh()
+   renderCharacters().catch(() => {})
+   renderTexts().catch(() => {})
+-  refreshTimer = setInterval(refresh, 5000)
++  refreshTimer = setInterval(() => { if (!document.hidden) void refresh() }, 5000)
+ }

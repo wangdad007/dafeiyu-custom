@@ -1,0 +1,17 @@
+node_modules/
+.DS_Store
+*.log
+*.tmp
+*.bak
+daemon.json
+daemon.lock
+companion-usage.json
+layout.json
+compatibility.json
+installed-integration.json
+build/
+diagnostics/
+.impeccable/
+runtime/bin/
+assets/pet/
+*.app/

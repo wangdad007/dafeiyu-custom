@@ -1,0 +1,19 @@
+{
+  "appliedAt": "2026-11-25T17:53:23.114Z",
+  "backup": "/Users/hacker/.dafeiyu/config.json.before-bigfish-dialogue-1795629203108-da845fe4.bak",
+  "counts": {
+    "thinking": 8,
+    "working": 24,
+    "waiting": 8,
+    "done": 8,
+    "error": 8,
+    "chatter": 25
+  },
+  "totalActiveLines": 81,
+  "original160LinesArchived": true,
+  "allOtherPetSettingsPreserved": true,
+  "character": "whale",
+  "scale": 0.5,
+  "whisperLevel": "low",
+  "restartRequired": false
+}

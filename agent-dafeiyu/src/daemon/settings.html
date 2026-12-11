@@ -1,0 +1,428 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>大肥鱼设置</title>
+<style nonce="__NONCE__">
+  /* Neutrals lean toward the whale blue (hue 255); the accent is reserved
+     for primary actions and the current selection. */
+  :root {
+    --bg: oklch(97.5% 0.006 255);
+    --surface: oklch(99.5% 0.003 255);
+    --raised: oklch(95.5% 0.008 255);
+    --text: oklch(24% 0.02 255);
+    --muted: oklch(52% 0.02 255);
+    --faint: oklch(68% 0.015 255);
+    --line: oklch(91% 0.01 255);
+    --accent: oklch(48% 0.16 262);
+    --accent-soft: oklch(93% 0.035 262);
+    --on-accent: oklch(98.5% 0.005 262);
+    --ok: oklch(58% 0.14 152);
+    --warn: oklch(68% 0.15 70);
+    --danger: oklch(56% 0.19 25);
+    --radius: 14px;
+    --ease: cubic-bezier(.2, .8, .2, 1);
+    --fast: 160ms;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: oklch(17% 0.015 255);
+      --surface: oklch(21% 0.018 255);
+      --raised: oklch(25% 0.02 255);
+      --text: oklch(94% 0.01 255);
+      --muted: oklch(72% 0.02 255);
+      --faint: oklch(56% 0.02 255);
+      --line: oklch(30% 0.02 255);
+      --accent: oklch(74% 0.12 262);
+      --accent-soft: oklch(31% 0.06 262);
+      --on-accent: oklch(18% 0.03 262);
+      --ok: oklch(74% 0.14 152);
+      --warn: oklch(80% 0.13 75);
+      --danger: oklch(72% 0.15 25);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+  }
+  main { max-width: 1040px; margin: 0 auto; padding: 40px 24px 64px; }
+  .page-head { margin-bottom: 28px; max-width: 640px; }
+  .page-head h1 { margin: 0; font-size: 30px; line-height: 1.2; letter-spacing: -0.01em; display: flex; align-items: baseline; gap: 10px; }
+  .page-head .version { color: var(--faint); font-size: 13px; font-weight: 500; letter-spacing: 0; }
+  .page-head p { margin: 6px 0 0; color: var(--muted); }
+
+  .layout { display: grid; grid-template-columns: 11rem minmax(0, 1fr); gap: 32px; align-items: start; }
+  .side { position: sticky; top: 24px; display: flex; flex-direction: column; gap: 18px; }
+  .nav-group-label {
+    padding: 0 12px 4px; color: var(--faint); font-size: 11px; font-weight: 600; letter-spacing: .14em;
+  }
+  .nav-item {
+    display: flex; align-items: center; gap: 8px; width: 100%; min-height: 40px; padding: 8px 12px;
+    border: 0; border-radius: 8px; background: none; color: var(--muted); font: inherit; font-weight: 500;
+    text-align: left; cursor: pointer; transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
+  }
+  .nav-item svg { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+  .nav-item:hover { background: var(--raised); color: var(--text); }
+  .nav-item[aria-current="page"] { background: var(--raised); color: var(--text); }
+  .nav-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+  .panel h2 { margin: 0 0 4px; font-size: 18px; }
+  .panel > .lead { margin: 0 0 16px; color: var(--muted); }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 8px 20px;
+    box-shadow: 0 1px 2px oklch(20% 0.02 255 / .04);
+  }
+  .card + .card { margin-top: 16px; }
+  .card-title { margin: 12px 0 0; font-size: 13px; font-weight: 600; color: var(--muted); }
+
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 52px; padding: 8px 0; border-top: 1px solid var(--line); }
+  .row:first-child { border-top: 0; }
+  .row-label { font-weight: 500; }
+  .row-hint { display: block; color: var(--muted); font-size: 13px; font-weight: 400; }
+  .control { display: flex; align-items: center; gap: 8px; }
+
+  button {
+    font: inherit; min-height: 32px; padding: 4px 14px; border: 1px solid var(--line); border-radius: 8px;
+    background: var(--surface); color: var(--text); cursor: pointer;
+    transition: background var(--fast) var(--ease), border-color var(--fast) var(--ease);
+  }
+  button:hover { background: var(--raised); }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  button.primary:hover { filter: brightness(1.06); }
+  button.danger { color: var(--danger); }
+  button:disabled { opacity: .5; cursor: default; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .hint { color: var(--muted); font-size: 13px; margin: 8px 0 0; }
+  .flush { margin: 0; }
+  .spaced { margin-top: 14px; }
+  code, .path {
+    font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;
+    background: var(--raised); border-radius: 6px; padding: 1px 6px; word-break: break-all;
+  }
+  ol { margin: 8px 0 0; padding-left: 20px; color: var(--muted); }
+  a { color: var(--accent); }
+  input[type="range"] { font: inherit; accent-color: var(--accent); }
+  input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px; }
+
+  .tabs { display: flex; gap: 4px; margin: 0 0 16px; border-bottom: 1px solid var(--line); }
+  .tabs button { min-height: 36px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--muted); padding: 4px 12px; margin-bottom: -1px; }
+  .tabs button:hover { color: var(--text); background: none; }
+  .tabs button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+  .row-text { min-width: 0; }
+  .control input[type="number"] { font: inherit; width: 88px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); }
+  .control select { font: inherit; min-height: 32px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); }
+  .segmented { display: inline-flex; padding: 2px; gap: 2px; border-radius: 9px; background: var(--raised); }
+  .segmented button { min-height: 28px; padding: 2px 12px; border: 0; border-radius: 7px; background: none; color: var(--muted); }
+  .segmented button:hover { color: var(--text); background: none; }
+  .segmented button[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px oklch(20% 0.02 255 / .12); }
+
+  /* Products */
+  .sources { list-style: none; margin: 0; padding: 4px 0; }
+  .source { border-top: 1px solid var(--line); }
+  .source:first-child { border-top: 0; }
+  .source-row {
+    display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 6px 6px; margin: 0 -6px;
+    border-radius: 8px; user-select: none; touch-action: none; cursor: grab;
+    transition: background var(--fast) var(--ease), opacity var(--fast) var(--ease);
+  }
+  .source-row:hover { background: var(--raised); }
+  .source.dragging .source-row { opacity: .45; cursor: grabbing; }
+  .source.drop-before { box-shadow: inset 0 2px 0 var(--accent); }
+  .source.drop-after { box-shadow: inset 0 -2px 0 var(--accent); }
+  .grip {
+    display: grid; place-items: center; width: 24px; height: 32px; padding: 0; border: 0; border-radius: 6px;
+    background: none; color: var(--faint); cursor: grab;
+  }
+  .grip:hover { background: none; color: var(--text); }
+  .grip svg { width: 14px; height: 14px; fill: currentColor; }
+  .badge {
+    display: grid; place-items: center; width: 28px; height: 28px; flex: none; border-radius: 8px;
+    color: #fff; font-size: 13px; font-weight: 700; background: var(--badge, var(--accent));
+  }
+  .source-main {
+    flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0;
+    border: 0; background: none; text-align: left; cursor: inherit;
+  }
+  .source-main:hover { background: none; }
+  .source-main:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+  .source-text { min-width: 0; }
+  .source-name { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+  .source-status { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--faint); }
+  .dot.ok { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .tag { padding: 0 8px; border-radius: 999px; font-size: 12px; font-weight: 600; color: var(--accent); background: var(--accent-soft); }
+  .chevron-box { margin-left: auto; display: grid; place-items: center; }
+  .chevron { width: 16px; height: 16px; flex: none; stroke: var(--faint); fill: none; stroke-width: 2; transition: transform var(--fast) var(--ease); }
+  .source.open .chevron { transform: rotate(90deg); }
+  .source.off .badge, .source.off .source-name { opacity: .45; }
+  .source-detail { padding: 4px 0 16px 72px; font-size: 13px; }
+  .source-detail dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; margin: 0 0 12px; }
+  .source-detail dt { color: var(--muted); }
+  .source-detail dd { margin: 0; }
+
+  .switch { position: relative; width: 40px; height: 24px; flex: none; }
+  .switch input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; margin: 0; cursor: pointer; }
+  .switch span { position: absolute; inset: 0; border-radius: 999px; background: var(--line); transition: background var(--fast) var(--ease); pointer-events: none; }
+  .switch span::after {
+    content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%;
+    background: #fff; box-shadow: 0 1px 2px oklch(0% 0 0 / .25); transition: transform var(--fast) var(--ease);
+  }
+  .switch input:checked + span { background: var(--accent); }
+  .switch input:checked + span::after { transform: translateX(16px); }
+  .switch input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* Characters and bubble lines */
+  .characters { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 12px; padding: 12px 0; }
+  .character {
+    display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 12px 8px; border-radius: 12px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--text); font: inherit; cursor: pointer;
+  }
+  .character:hover { border-color: var(--faint); background: var(--bg); }
+  .character[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 1px var(--accent); }
+  .character canvas, .character img { width: 96px; height: 104px; object-fit: contain; }
+  .character small { color: var(--muted); font-size: 12px; }
+  .install { display: flex; gap: 8px; flex-wrap: wrap; }
+  .install input {
+    flex: 1; min-width: 200px; min-height: 32px; padding: 4px 12px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--text); font: inherit;
+  }
+  .texts { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; padding: 12px 0; }
+  .texts label { display: block; font-weight: 600; margin-bottom: 4px; }
+  .texts textarea {
+    width: 100%; min-height: 96px; resize: vertical; padding: 8px 10px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--text); font: inherit; font-size: 13px;
+  }
+  .card-footer { padding: 12px 0; border-top: 1px solid var(--line); }
+
+  #toast {
+    position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 8px);
+    background: var(--text); color: var(--bg); padding: 8px 16px; border-radius: 10px;
+    opacity: 0; transition: opacity var(--fast) var(--ease), transform var(--fast) var(--ease); pointer-events: none; font-size: 13px;
+  }
+  #toast.show { opacity: 1; transform: translate(-50%, 0); }
+  #offline { display: none; }
+  body.offline #offline { display: block; }
+  body.offline #content { display: none; }
+
+  @media (max-width: 760px) {
+    main { padding: 24px 16px 48px; }
+    .page-head h1 { font-size: 24px; }
+    .layout { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+    .side { position: static; flex-direction: row; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+    .side::-webkit-scrollbar { display: none; }
+    .nav-group { display: flex; gap: 4px; flex: none; }
+    .nav-group-label { display: none; }
+    .nav-item { width: auto; white-space: nowrap; }
+    .source-detail { padding-left: 0; }
+    .row { flex-wrap: wrap; }
+  }
+  /* Local addition: inherit the existing settings palette and controls. */
+  #panel-companion .companion-status { padding: 18px 20px; }
+  #panel-companion h3 { margin: 0 0 6px; font-size: 15px; }
+  #panel-companion p { overflow-wrap: anywhere; }
+  #panel-companion .companion-actions { margin-top: 16px; flex-wrap: wrap; }
+  #panel-companion .companion-detail { margin-top: 14px; }
+  #panel-companion .companion-form { padding: 4px 20px 18px; }
+  #panel-companion .companion-field { padding: 14px 0; border-bottom: 1px solid var(--line); }
+  #panel-companion .companion-field label { display: block; font-weight: 600; margin-bottom: 6px; }
+  #panel-companion .companion-field .hint { margin: 6px 0 0; }
+  #panel-companion .companion-field input,
+  #panel-companion .companion-field textarea {
+    box-sizing: border-box; max-width: 100%; min-height: 40px;
+    border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+    background: var(--bg); color: var(--text); font: inherit; caret-color: var(--accent);
+  }
+  #panel-companion .companion-field textarea { display: block; width: 100%; resize: vertical; min-height: 108px; }
+  #panel-companion .companion-field input[type="number"] { width: 110px; margin-right: 8px; }
+  #panel-companion .companion-field input[type="text"] { width: 100%; }
+  #panel-companion :is(input, textarea, button):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  #panel-companion :is(input, textarea)::selection { background: var(--accent-soft); color: var(--text); }
+  #panel-companion textarea::placeholder { color: var(--muted); }
+  #panel-companion [role="alert"] { color: var(--danger); margin: 12px 0 0; }
+  #panel-companion .companion-save { margin-top: 18px; align-items: center; flex-wrap: wrap; }
+  #panel-companion .companion-save .hint { margin: 0; }
+  #panel-companion code { overflow-wrap: anywhere; }
+  #panel-companion button { min-height: 40px; }
+  @media (max-width: 760px) {
+    #panel-companion .companion-status { padding: 16px; }
+    #panel-companion .companion-form { padding-inline: 16px; }
+    #panel-companion .companion-actions { align-items: stretch; }
+    #panel-companion .companion-actions button { flex: 1 1 auto; }
+  }
+
+</style>
+</head>
+<body>
+<main>
+  <header class="page-head">
+    <h1>大肥鱼设置 <span class="version" id="version"></span></h1>
+    <p>接入你在用的 AI 编程工具，桌宠会跟着它们的任务思考、干活、提醒你。</p>
+  </header>
+
+  <div class="card" id="offline">
+    <p class="card-title">连不上大肥鱼</p>
+    <p class="hint">桌宠可能已经关闭，或者这个页面的链接已过期。请在桌宠上右键选择「设置…」重新打开，或在终端运行 <code>dafeiyu settings</code>。</p>
+  </div>
+
+  <div class="layout" id="content">
+    <nav class="side" aria-label="设置分区">
+      <div class="nav-group">
+        <div class="nav-group-label">接入</div>
+        <button type="button" class="nav-item" data-section="sources" aria-controls="panel-sources">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0zM12 17v4"/></svg>接入的产品
+        </button>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-label">外观</div>
+        <button type="button" class="nav-item" data-section="character" aria-controls="panel-character">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>形象
+        </button>
+        <button type="button" class="nav-item" data-section="texts" aria-controls="panel-texts">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg>气泡文案
+        </button>
+        <button type="button" class="nav-item" data-section="display" aria-controls="panel-display">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>外观与行为
+        </button>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-label">其他</div>
+        <button type="button" class="nav-item" data-section="companion" aria-controls="panel-companion">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>屏幕陪伴
+        </button>
+        <button type="button" class="nav-item" data-section="about" aria-controls="panel-about">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h0"/></svg>关于
+        </button>
+      </div>
+    </nav>
+
+    <div>
+      <section class="panel" id="panel-sources" data-panel="sources" aria-labelledby="sources-title">
+        <h2 id="sources-title">接入的产品</h2>
+        <p class="lead">多个产品同时有任务时，桌宠先显示最需要你处理的（等你确认 &gt; 出错 &gt; 工作中）；一样急时按下面的顺序。拖动整行调整顺序，或聚焦左侧手柄后按 ↑ ↓。</p>
+        <div class="card">
+          <div class="row">
+            <span class="row-label">批量开关<span class="row-hint" id="sources-count"></span></span>
+            <div class="control"><span class="segmented" id="sources-bulk"></span></div>
+          </div>
+        </div>
+        <div class="card">
+          <ol class="sources" id="sources"></ol>
+        </div>
+      </section>
+
+      <template id="dsh-help">
+        <p class="hint flush">在 DSH 中安装本插件即可接入（先卸载原版 dsh-dafeiyu）：</p>
+        <ol>
+          <li>从 <a data-release target="_blank" rel="noopener noreferrer">Release 页</a>下载 <code>agent-dafeiyu.tgz</code></li>
+          <li>DSH →「插件 → 添加插件」，填入下载的 <code>.tgz</code> 的完整路径</li>
+          <li>插件设置里的「运行方式」保持「共享桌宠」</li>
+        </ol>
+      </template>
+
+      <section class="panel" id="panel-character" data-panel="character" aria-labelledby="character-title" hidden>
+        <h2 id="character-title">形象</h2>
+        <p class="lead">内置皮肤可以直接点击切换，也可以在桌宠右键「形象」里换。</p>
+        <div class="card">
+          <div class="characters" id="characters"></div>
+          <div class="card-footer">
+            <div class="install">
+              <input id="petdex-name" type="text" placeholder="petdex 宠物名或链接，例如 bulby" autocomplete="off">
+              <button class="primary" type="button" id="petdex-install">安装</button>
+              <button type="button" id="characters-refresh">刷新</button>
+            </div>
+            <p class="hint">到 <a href="https://petdex.dev/collections" target="_blank" rel="noopener noreferrer">petdex.dev</a> 挑一只宠物，把它的名字或网页链接粘贴到上面再点「安装」。用 <code>npx codex-pets add</code> 装的宠物点「刷新」即可出现。</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-texts" data-panel="texts" aria-labelledby="texts-title" hidden>
+        <h2 id="texts-title">气泡文案</h2>
+        <p class="lead">每行一句，随机挑一句显示；「干活中」里可以用 <code>{task}</code> 代表当前任务。留空的分组用内置文案。</p>
+        <div class="card">
+          <div class="texts" id="texts"></div>
+          <div class="card-footer actions">
+            <button class="primary" type="button" id="texts-save">保存文案</button>
+            <button type="button" id="texts-reset">全部恢复默认</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-display" data-panel="display" aria-labelledby="display-title" hidden>
+        <h2 id="display-title">外观与行为</h2>
+        <p class="lead">改动会立刻应用到桌宠。</p>
+        <div class="tabs" role="tablist" aria-label="外观与行为">
+          <button type="button" role="tab" id="tab-display" data-tab="display" aria-controls="tabpanel-display">显示</button>
+          <button type="button" role="tab" id="tab-motion" data-tab="motion" aria-controls="tabpanel-motion">动作与拖拽</button>
+        </div>
+        <div role="tabpanel" id="tabpanel-display" data-tabpanel="display" aria-labelledby="tab-display"></div>
+        <div role="tabpanel" id="tabpanel-motion" data-tabpanel="motion" aria-labelledby="tab-motion" hidden></div>
+      </section>
+
+      <section class="panel" id="panel-companion" data-panel="companion" aria-labelledby="companion-title" hidden>
+        <h2 id="companion-title">屏幕陪伴</h2>
+        <p class="lead">让大肥鱼理解前台窗口，用女仆口吻关心你。每次有效观察都说一句；只显示文字，不会替你操作电脑。</p>
+        <div class="card companion-status">
+          <div role="status" aria-live="polite" aria-atomic="true">
+            <h3 id="companion-state">正在读取陪伴状态…</h3>
+            <p class="hint flush" id="companion-reason">读取设置不会截图，也不会调用模型。</p>
+          </div>
+          <div class="actions companion-actions">
+            <button type="button" class="primary" id="companion-start" disabled>开始观察</button>
+            <button type="button" id="companion-stop">尝试暂停观察</button>
+            <button type="button" id="companion-preview" disabled>预览气泡（不截图）</button>
+            <button type="button" id="companion-retry" hidden>重新读取状态</button>
+          </div>
+          <p id="companion-error" role="alert" hidden></p>
+          <p class="hint companion-detail">点击「开始观察」后，前台窗口图片会经本机 CC Switch 转发给当前上游服务商，使用 API 额度。截图只在内存中处理，不保存到文件；普通浏览器或编辑器窗口仍可能包含隐私，请按需添加排除应用。暂停后不再发起采集或上传；已经发出的请求无法撤回。</p>
+        </div>
+        <div class="card">
+          <div class="row"><span class="row-label">发言策略<span class="row-hint">仍遵守冷却、隐私保护和调用上限。</span></span><span>必须说一句，不由模型选择沉默</span></div>
+          <div class="row"><span class="row-label">模型与思考强度<span class="row-hint">不跟随当前编程会话，也不会自动换模型。</span></span><span id="companion-model">Haiku → gpt-6-luna · 轻度 / low</span></div>
+          <div class="row"><span class="row-label">图片兼容性</span><span id="companion-compatibility">正在检查…</span></div>
+          <div class="row"><span class="row-label">屏幕录制权限<span class="row-hint" id="companion-permission-state">正在检查…</span></span><button type="button" id="companion-permission" disabled>申请权限</button></div>
+          <p class="hint">如果没有弹出授权窗口，请到 macOS「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」允许大肥鱼屏幕陪伴或系统显示的对应启动程序，然后刷新本页。授权不会自动开始观察。</p>
+          <p class="hint" id="companion-usage">过去一小时的调用：0 次</p>
+        </div>
+        <form class="card companion-form" id="companion-form">
+          <div class="companion-field"><label for="companion-address">怎样称呼你</label><input type="text" id="companion-address" maxlength="32" required autocomplete="off"></div>
+          <div class="companion-field"><label for="companion-persona">陪伴人设</label><textarea id="companion-persona" maxlength="2000" required rows="5" aria-describedby="companion-persona-hint"></textarea><p class="hint" id="companion-persona-hint">保留大肥鱼的形象和动作，只调整主动搭话的语气。</p></div>
+          <div class="companion-field"><label for="companion-interval">检查间隔</label><input type="number" id="companion-interval" min="60" max="3600" step="1" required aria-describedby="companion-interval-hint">秒<p class="hint" id="companion-interval-hint">60–3600 秒。画面不变也会在冷却结束后请求一句话，可能增加调用量；忙碌、锁屏或离开电脑时仍跳过，不积压补发。</p></div>
+          <div class="companion-field"><label for="companion-cooldown">发言冷却</label><input type="number" id="companion-cooldown" min="60" max="7200" step="1" required aria-describedby="companion-cooldown-hint">秒<p class="hint" id="companion-cooldown-hint">60–7200 秒。与原有碎碎念共享间隔；冷却期间不发送图片。</p></div>
+          <div class="companion-field"><label for="companion-limit">每小时最多调用</label><input type="number" id="companion-limit" min="1" max="60" step="1" required aria-describedby="companion-limit-hint">次<p class="hint" id="companion-limit-hint">1–60 次，默认 12 次。达到上限后等待，不自动重试；实际费用以服务商计费为准。</p></div>
+          <div class="companion-field"><label for="companion-exclusions">额外排除的应用</label><textarea id="companion-exclusions" rows="3" spellcheck="false" autocapitalize="off" placeholder="com.apple.Safari&#10;com.google.Chrome" aria-describedby="companion-exclusions-hint"></textarea><p class="hint" id="companion-exclusions-hint">每行一个应用 Bundle ID，例如上面的浏览器。密码管理器、钥匙串、系统设置和桌宠本身已固定排除，不能在这里取消。</p></div>
+          <div class="actions companion-save"><button type="submit" class="primary" id="companion-save" disabled>保存陪伴设置</button><span class="hint" id="companion-dirty">保存会暂停观察，需要手动重新开始。</span></div>
+        </form>
+      </section>
+
+      <section class="panel" id="panel-about" data-panel="about" aria-labelledby="about-title" hidden>
+        <h2 id="about-title">关于</h2>
+        <p class="lead">配置、日志和自定义台词都在本机。</p>
+        <div class="card">
+          <div class="row"><span class="row-label">配置目录</span><span class="path" id="home-path"></span></div>
+          <div class="row"><span class="row-label">日志</span><span class="path" id="log-path"></span></div>
+          <div class="row"><span class="row-label">碎碎念台词</span><span class="hint flush">编辑配置目录下的 <code>whispers.json</code></span></div>
+        </div>
+      </section>
+    </div>
+  </div>
+</main>
+<div id="toast" role="status"></div>
+<script nonce="__NONCE__">
+__SCRIPT__
+</script>
+</body>
+</html>

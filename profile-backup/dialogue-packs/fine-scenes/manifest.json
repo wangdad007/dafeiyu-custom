@@ -1,0 +1,47 @@
+{
+  "name": "大肥鱼细分场景文案",
+  "createdAt": "2026-11-25T18:03:31.371Z",
+  "source": "https://github.com/gosomea/dsh-bigfish/blob/main/docs/default-dialogue.json",
+  "originalSourcePack": "/Users/hacker/.dafeiyu/dialogue-packs/dsh-bigfish.Lpivhs",
+  "sourceSha256": "adbc52fbc8de7df7e2e19ebb330c164494fba9b34aa50bffdd96fec9a1b5d0e4",
+  "sceneCounts": {
+    "thinking": 8,
+    "working": 6,
+    "waiting": 8,
+    "done": 8,
+    "error": 8,
+    "chatter": 25,
+    "preparing": 8,
+    "reading": 8,
+    "searching": 8,
+    "webSearch": 8,
+    "browsing": 8,
+    "editing": 8,
+    "commanding": 8,
+    "testing": 8,
+    "building": 8,
+    "checking": 8,
+    "agent": 8,
+    "results": 8,
+    "question": 8,
+    "approval": 8,
+    "toolError": 8,
+    "stopped": 8,
+    "idle": 8
+  },
+  "totalLines": 199,
+  "excludedUnobservableScenes": [
+    "image",
+    "export",
+    "parallel",
+    "background",
+    "writing"
+  ],
+  "privacy": "命令在 hook 本地分类，只发送 testing/building/checking 标签。不增加文件名、命令正文、代码、提示词或微信数据。",
+  "notes": [
+    "工作场景使用细分分类，无法识别时回退通用文案。",
+    "API 限流、登录、额度等错误保持宿主的原始明确提示。",
+    "部分新增文案为原创适配，来源文案保留 MIT 许可。",
+    "本地修改安装包源码，升级或重装 agent-dafeiyu 可能覆盖补丁；original/ 中保留原始程序文件。"
+  ]
+}

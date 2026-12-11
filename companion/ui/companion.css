@@ -1,0 +1,33 @@
+  /* Local addition: inherit the existing settings palette and controls. */
+  #panel-companion .companion-status { padding: 18px 20px; }
+  #panel-companion h3 { margin: 0 0 6px; font-size: 15px; }
+  #panel-companion p { overflow-wrap: anywhere; }
+  #panel-companion .companion-actions { margin-top: 16px; flex-wrap: wrap; }
+  #panel-companion .companion-detail { margin-top: 14px; }
+  #panel-companion .companion-form { padding: 4px 20px 18px; }
+  #panel-companion .companion-field { padding: 14px 0; border-bottom: 1px solid var(--line); }
+  #panel-companion .companion-field label { display: block; font-weight: 600; margin-bottom: 6px; }
+  #panel-companion .companion-field .hint { margin: 6px 0 0; }
+  #panel-companion .companion-field input,
+  #panel-companion .companion-field textarea {
+    box-sizing: border-box; max-width: 100%; min-height: 40px;
+    border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+    background: var(--bg); color: var(--text); font: inherit; caret-color: var(--accent);
+  }
+  #panel-companion .companion-field textarea { display: block; width: 100%; resize: vertical; min-height: 108px; }
+  #panel-companion .companion-field input[type="number"] { width: 110px; margin-right: 8px; }
+  #panel-companion .companion-field input[type="text"] { width: 100%; }
+  #panel-companion :is(input, textarea, button):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  #panel-companion :is(input, textarea)::selection { background: var(--accent-soft); color: var(--text); }
+  #panel-companion textarea::placeholder { color: var(--muted); }
+  #panel-companion [role="alert"] { color: var(--danger); margin: 12px 0 0; }
+  #panel-companion .companion-save { margin-top: 18px; align-items: center; flex-wrap: wrap; }
+  #panel-companion .companion-save .hint { margin: 0; }
+  #panel-companion code { overflow-wrap: anywhere; }
+  #panel-companion button { min-height: 40px; }
+  @media (max-width: 760px) {
+    #panel-companion .companion-status { padding: 16px; }
+    #panel-companion .companion-form { padding-inline: 16px; }
+    #panel-companion .companion-actions { align-items: stretch; }
+    #panel-companion .companion-actions button { flex: 1 1 auto; }
+  }

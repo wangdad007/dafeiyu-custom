@@ -1,0 +1,1461 @@
+--- a/native/macos/Sources/PetController.swift
++++ b/native/macos/Sources/PetController.swift
+@@ -5,8 +5,7 @@
+ /// Native AppKit companion controller. Implements the full BigFish feature set
+ /// on Apple's official APIs:
+ /// - Borderless transparent NSPanel, `fullScreenAuxiliary` + `canJoinAllSpaces`
+-///   + `.floating` level, re-asserted every 2 s so the pet stays above
+-///   full-screen apps.
++///   + `.floating` level, re-asserted on Space or app changes.
+ /// - Faithful port of the Qt helper's status card, multi-task card, animation
+ ///   model, drag/click interactions, right-click menu,
+ ///   idle micro-animations and layout persistence.
+@@ -34,8 +33,10 @@
+     static let persistentStates: Set<String> = ["THINKING", "WORKING", "WAITING", "ERROR"]
+ 
+     let model: ClipPlayer
+-    let manifest: [String: Any]
+     let assetRoot: URL
++    private typealias ActionGroup = (label: String, items: [(label: String, clip: String, line: String)])
++    private let parsedActionMenuGroups: [ActionGroup]
++    private let parsedMoveClips: [String: (stride: CGFloat, curve: [Double])]
+     let layoutURL: URL
+     var webuiURL: String
+     var openLabel = ProcessInfo.processInfo.environment["DAFEIYU_OPEN_LABEL"] ?? "打开 DSH"
+@@ -59,25 +60,20 @@
+     let eventLogURL: URL?
+     let snapshotURL: URL?
+ 
+-    /// Compressed frame bytes are read from disk on demand. The full whale
+-    /// set is ~14,700 WebP files (~236 MB); keeping them resident made the
+-    /// helper's memory floor enormous. This cache bounds a long session.
+-    private var frameBytes: [String: Data] = [:]
+-    private var frameBytesOrder: [String] = []
+-    private var frameBytesTotal = 0
+-    private static let compressedFrameCacheBytes = 64 * 1024 * 1024
+-    private let imageCache = NSCache<NSString, NSImage>()
+-    /// Decoded frames are held only in this bounded cache: a 24 fps set is
+-    /// thousands of frames and each decoded one costs about 0.55 MB.
+-    private static let decodedFrameCache = 24
+-    /// Whether the last tick painted the bubble; used to repaint when a
+-    /// time-based status/overlay expiry changes the visible card.
+-    private var lastTickBubbleVisible = false
+-    private var maxFrameWidth: CGFloat = 238
+-    private var maxFrameHeight: CGFloat = 260
+-    /// Clips with wide props are drawn centred on the pet and may be wider
+-    /// than the pet's own frame; the window leaves room for the widest.
+-    private var maxClipWidth: CGFloat = 238
++    private let frameCache: PetFrameCache
++    private let maxFrameWidth: CGFloat
++    private let maxFrameHeight: CGFloat
++    /// Wide props can exceed the pet's own frame; reserve room even before playing them.
++    private let maxClipWidth: CGFloat
++    private let pixelScale: CGFloat
++    private let bubbleHeadroom: CGFloat
++    private struct PrefetchContext: Equatable {
++        let clip: String
++        let targetMaxPixelSize: CGFloat
++        let advancing: Bool
++    }
++    private var prefetchContext: PrefetchContext?
++    private var prefetchedFrameIndex: Int?
+ 
+     private(set) var panel: NSPanel?
+     private(set) var contentView: PetView?
+@@ -95,11 +91,15 @@
+     var statusState = "IDLE"
+     var statusMessage = "我在这儿等新任务哦"
+     var statusDetail = "DSH · 等待下一次任务"
+-    var statusDeadlineMs: Int?
++    var statusDeadlineMs: Int? {
++        didSet { if statusDeadlineMs != nil && animTimer == nil { syncAnimTimer() } }
++    }
+     var overlayState: String?
+     var overlayMessage = ""
+     var overlayDetail = ""
+-    var overlayDeadlineMs: Int?
++    var overlayDeadlineMs: Int? {
++        didSet { if overlayDeadlineMs != nil && animTimer == nil { syncAnimTimer() } }
++    }
+     var task = ""
+     var tasks: [[String: Any]] = []
+ 
+@@ -110,6 +110,18 @@
+     private(set) var dragging = false
+ 
+     private var animTimer: Timer?
++    private enum AnimationCadence: Equatable {
++        case motion, deadlines, clip(nextFrameAt: Int)
++    }
++    private var animationCadence: AnimationCadence?
++    private var frameTimeRemainder = 0.0
++    private enum InactiveReason: Hashable { case sleeping, locked, inactiveSession }
++    private var inactiveReasons: Set<InactiveReason> = []
++    private var screenInactive = false
++    private var workspaceObservers: [NSObjectProtocol] = []
++    private var screenLockObservers: [NSObjectProtocol] = []
++    private var globalMouseMonitor: Any?
++    private var localMouseMonitor: Any?
+     private var keepFrontTimer: Timer?
+     private var clickThroughTimer: Timer?
+     private struct ClickThroughState: Equatable {
+@@ -117,8 +129,7 @@
+         let panelFrame: NSRect
+         let petX: CGFloat
+         let petY: CGFloat
+-        let bubbleVisible: Bool
+-        let bubbleSize: NSSize
++        let bubbleRect: NSRect?
+         let dockEdge: String?
+     }
+     private var lastClickThroughState: ClickThroughState?
+@@ -175,8 +186,7 @@
+     private static let tiltSettle: CFTimeInterval = 0.09
+     private var snapshotSaved = false
+     private var quitting = false
+-    /// "本次隐藏" hides the pet for the rest of this run; the 2 s keepFront
+-    /// re-assert must not pull it back. Relaunching the app shows it again.
++    /// "本次隐藏" hides the pet until relaunch.
+     private var userHidden = false
+ 
+     init(model: ClipPlayer,
+@@ -187,8 +197,29 @@
+          eventLogURL: URL?,
+          snapshotURL: URL?) {
+         self.model = model
+-        self.manifest = manifest
+         self.assetRoot = assetRoot
++        self.parsedActionMenuGroups = Self.parseActionMenuGroups(manifest)
++        self.parsedMoveClips = (manifest["moveClips"] as? [String: Any] ?? [:]).compactMapValues { value in
++            guard let source = value as? [String: Any] else { return nil }
++            return (stride: CGFloat(Self.doubleValue(source["stride"]) ?? 120),
++                    curve: (source["curve"] as? [Any] ?? []).compactMap { Self.doubleValue($0) })
++        }
++        let maxFrameWidth = manifest["maxFrameWidth"] as? Int ?? 238
++        let maxFrameHeight = manifest["maxFrameHeight"] as? Int ?? 260
++        let maxClipWidth = manifest["maxClipWidth"] as? Int ?? maxFrameWidth
++        self.maxFrameWidth = CGFloat(maxFrameWidth)
++        self.maxFrameHeight = CGFloat(maxFrameHeight)
++        self.maxClipWidth = CGFloat(maxClipWidth)
++        self.pixelScale = CGFloat(Self.doubleValue(manifest["pixelScale"]) ?? 1)
++        self.bubbleHeadroom = CGFloat(Self.doubleValue(manifest["bubbleHeadroom"]) ?? 52)
++        let sheet = manifest["spritesheet"] as? [String: Any]
++        frameCache = PetFrameCache(
++            assetRoot: assetRoot,
++            maxSourceDimension: max(maxFrameWidth, maxFrameHeight, maxClipWidth),
++            sheetURL: (sheet?["file"] as? String).map { assetRoot.appendingPathComponent($0) },
++            sheetCell: CGSize(width: Self.doubleValue(sheet?["cellWidth"]) ?? 0,
++                              height: Self.doubleValue(sheet?["cellHeight"]) ?? 0)
++        )
+         self.layoutURL = layoutURL
+         self.webuiURL = webuiURL
+         self.eventLogURL = eventLogURL
+@@ -223,22 +254,11 @@
+         self.lastTickMs = Self.nowMs()
+         super.init()
+ 
+-        if let mfw = manifest["maxFrameWidth"] as? Int { maxFrameWidth = CGFloat(mfw) }
+-        if let mfh = manifest["maxFrameHeight"] as? Int { maxFrameHeight = CGFloat(mfh) }
+-        maxClipWidth = CGFloat(manifest["maxClipWidth"] as? Int ?? Int(maxFrameWidth))
+-        pixelScale = CGFloat(Self.doubleValue(manifest["pixelScale"]) ?? 1)
+-        bubbleHeadroom = CGFloat(Self.doubleValue(manifest["bubbleHeadroom"]) ?? 52)
+-        loadFrames()
+         if !isHeadless() {
+             buildWindow()
+             restorePosition()
+             startTimers()
+-            NotificationCenter.default.addObserver(
+-                self,
+-                selector: #selector(screenParametersChanged),
+-                name: NSApplication.didChangeScreenParametersNotification,
+-                object: nil
+-            )
++            installWindowObservers()
+         }
+     }
+ 
+@@ -247,76 +267,6 @@
+     }
+ 
+     // MARK: - Frames & geometry
+-
+-    /// Sprite-sheet characters (codex-pets packs) name frames
+-    /// "cell:<column>:<row>:..." and are cropped from one sheet.
+-    private var sheetImage: CGImage?
+-    private var sheetCell = CGSize.zero
+-    /// Drawn size per frame pixel: 2 for small codex cells, 1 for the whale.
+-    private var pixelScale: CGFloat = 1
+-    /// Transparent space above the head inside a frame, in frame pixels.
+-    private var bubbleHeadroom: CGFloat = 52
+-
+-    /// Load the clip player's static assets. Frames themselves are read on
+-    /// demand in `frameImage(for:)`; only sheet characters are loaded whole.
+-    private func loadFrames() {
+-        if let sheet = manifest["spritesheet"] as? [String: Any], let file = sheet["file"] as? String {
+-            sheetCell = CGSize(width: Self.doubleValue(sheet["cellWidth"]) ?? 0, height: Self.doubleValue(sheet["cellHeight"]) ?? 0)
+-            if let data = try? Data(contentsOf: assetRoot.appendingPathComponent(file)),
+-               let image = NSImage(data: data) {
+-                sheetImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+-            }
+-        }
+-        imageCache.totalCostLimit = Self.decodedFrameCache * decodedFrameBytes
+-    }
+-
+-    private var decodedFrameBytes: Int { Int(maxFrameWidth * maxFrameHeight * 4) }
+-
+-    /// Compressed bytes for one frame, read from disk the first time it is
+-    /// shown. Evicts oldest entries in batches so the per-load cost stays
+-    /// amortised O(1) on the UI thread.
+-    private func compressedFrameBytes(for frame: String) -> Data? {
+-        if let cached = frameBytes[frame] { return cached }
+-        guard let data = try? Data(contentsOf: assetRoot.appendingPathComponent(frame)) else { return nil }
+-        frameBytes[frame] = data
+-        frameBytesOrder.append(frame)
+-        frameBytesTotal += data.count
+-        if frameBytesTotal > Self.compressedFrameCacheBytes {
+-            let drop = max(1, frameBytesOrder.count / 8)
+-            for evicted in frameBytesOrder.prefix(drop) {
+-                if let removed = frameBytes.removeValue(forKey: evicted) {
+-                    frameBytesTotal -= removed.count
+-                }
+-            }
+-            frameBytesOrder.removeFirst(drop)
+-            // Multiple frames can still overshoot if they are unusually big;
+-            // keep the hard bound even then.
+-            while frameBytesTotal > Self.compressedFrameCacheBytes, let oldest = frameBytesOrder.first {
+-                frameBytesOrder.removeFirst()
+-                if let removed = frameBytes.removeValue(forKey: oldest) {
+-                    frameBytesTotal -= removed.count
+-                }
+-            }
+-        }
+-        return data
+-    }
+-
+-    private func frameImage(for frame: String) -> NSImage? {
+-        let key = frame as NSString
+-        if let cached = imageCache.object(forKey: key) { return cached }
+-        if let sheet = sheetImage {
+-            let parts = frame.split(separator: ":")
+-            guard parts.count >= 3, let column = Double(parts[1]), let row = Double(parts[2]),
+-                  let cell = sheet.cropping(to: CGRect(x: column * sheetCell.width, y: row * sheetCell.height,
+-                                                        width: sheetCell.width, height: sheetCell.height)) else { return nil }
+-            let image = NSImage(cgImage: cell, size: sheetCell)
+-            imageCache.setObject(image, forKey: key, cost: decodedFrameBytes)
+-            return image
+-        }
+-        guard let data = compressedFrameBytes(for: frame), let image = NSImage(data: data) else { return nil }
+-        imageCache.setObject(image, forKey: key, cost: decodedFrameBytes)
+-        return image
+-    }
+ 
+     private var petWidth: CGFloat { maxFrameWidth * scale * pixelScale }
+     private var petHeight: CGFloat { maxFrameHeight * scale * pixelScale }
+@@ -535,8 +485,7 @@
+         guard let panel = panel else { return }
+         if dockEdge != nil {
+             placeDocked()
+-            updateClickThrough(force: true)
+-            contentView?.needsDisplay = true
++            syncPresentation()
+             return
+         }
+         let geometry = screenContaining(NSPoint(x: x + petWidth / 2, y: y + petHeight / 2))?.visibleFrame
+@@ -561,8 +510,7 @@
+         self.petY = position.y
+ 
+         panel.setFrameOrigin(NSPoint(x: windowX, y: windowY))
+-        updateClickThrough(force: true)
+-        contentView?.needsDisplay = true
++        syncPresentation()
+     }
+ 
+     private func restorePosition() {
+@@ -612,7 +560,6 @@
+         panel.setFrameOrigin(origin)
+         contentView.frame = NSRect(origin: .zero, size: size)
+         moveToPet(petX, petY)
+-        contentView.needsDisplay = true
+     }
+ 
+     // MARK: - Window
+@@ -626,12 +573,14 @@
+             defer: false
+         )
+         panel.isOpaque = false
++        panel.colorSpace = .sRGB
+         panel.backgroundColor = .clear
+         panel.hasShadow = false
+         panel.level = .floating
+         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+         panel.hidesOnDeactivate = false
+         panel.ignoresMouseEvents = false
++        panel.acceptsMouseMovedEvents = true
+         panel.isMovableByWindowBackground = false
+         panel.title = "大肥鱼"
+ 
+@@ -643,9 +592,8 @@
+     }
+ 
+     func show() {
+-        guard !isHeadless(), !userHidden, !quitting else { return }
++        guard !isHeadless(), !userHidden, !screenInactive, !quitting else { return }
+         startTimers()
+-        panel?.orderFrontRegardless()
+         keepFront()
+         updateClickThrough(force: true)
+     }
+@@ -654,15 +602,65 @@
+         moveToPet(petX, petY)
+     }
+ 
++    @objc private func backingPropertiesChanged() {
++        syncPresentation(forceBubble: true)
++    }
++
++    private func installWindowObservers() {
++        NotificationCenter.default.addObserver(self, selector: #selector(screenParametersChanged),
++                                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
++        NotificationCenter.default.addObserver(self, selector: #selector(backingPropertiesChanged),
++                                               name: NSWindow.didChangeBackingPropertiesNotification, object: panel)
++        let workspace = NSWorkspace.shared.notificationCenter
++        for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification] {
++            workspaceObservers.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
++                self?.keepFront()
++            })
++        }
++        let activityEvents: [(Notification.Name, InactiveReason, Bool)] = [
++            (NSWorkspace.screensDidSleepNotification, .sleeping, true),
++            (NSWorkspace.screensDidWakeNotification, .sleeping, false),
++            (NSWorkspace.sessionDidResignActiveNotification, .inactiveSession, true),
++            (NSWorkspace.sessionDidBecomeActiveNotification, .inactiveSession, false),
++        ]
++        for (name, reason, inactive) in activityEvents {
++            workspaceObservers.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
++                self?.setInactive(reason, inactive)
++            })
++        }
++        let distributed = DistributedNotificationCenter.default()
++        for (name, inactive) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
++            screenLockObservers.append(distributed.addObserver(forName: Notification.Name(name), object: nil,
++                                                               queue: .main) { [weak self] _ in
++                self?.setInactive(.locked, inactive)
++            })
++        }
++    }
++
++    private func setInactive(_ reason: InactiveReason, _ inactive: Bool) {
++        if inactive { inactiveReasons.insert(reason) } else { inactiveReasons.remove(reason) }
++        let next = !inactiveReasons.isEmpty
++        guard screenInactive != next else { return }
++        screenInactive = next
++        if next {
++            stopTimers()
++        } else if !userHidden && !quitting {
++            lastTickMs = Self.nowMs()
++            tick() // Expire stale bubbles before repainting after unlock.
++            syncPresentation(forceBubble: true)
++            show()
++        }
++    }
++
+     // MARK: - Timers
+ 
+-    private var animationInterval: TimeInterval {
+-        if reducedMotion { return 0.04 }
+-        let frameSeconds = Double(model.activeClip.frameMs) / 1000 / playbackSpeed
+-        // Every tick then advances two frames: half the frame rate.
+-        if savingPower { return frameSeconds * 2 }
+-        // Sub-frame poll: a once-per-frame timer turns one early delivery into a whole-frame hitch.
+-        return min(0.02, max(0.008, frameSeconds / 3))
++    private var isAnimatingMotion: Bool {
++        fling != nil || walk != nil || squashStartedAt != nil || fadeFromFrame != nil
++            || tilt != 0 || tiltTarget != 0 || dragging
++    }
++
++    private var isClipAdvancing: Bool {
++        !reducedMotion && (dockEdge == nil || dockEngaged) && !model.held && !model.activeClip.frames.isEmpty
+     }
+ 
+     private var savingPower: Bool {
+@@ -670,30 +668,93 @@
+             && CACurrentMediaTime() - lastTouch > Self.powerSavingIdle
+     }
+ 
+-    private func startAnimTimer() {
+-        guard !userHidden, !quitting else { return }
++    private func syncAnimTimer(resetClock: Bool = false) {
++        guard panel != nil, !userHidden, !screenInactive, !quitting else { return }
++        if resetClock || animationCadence == nil || animationCadence == .deadlines {
++            lastTickMs = Self.nowMs()
++        }
++        let next: AnimationCadence?
++        if isAnimatingMotion {
++            next = .motion
++        } else if isClipAdvancing {
++            let clip = model.activeClip
++            let stepMs = Double(clip.frameMs) * (savingPower ? 2 : 1)
++            let remaining = (stepMs - Double(model.frameElapsedMs) - frameTimeRemainder) / playbackSpeed
++            next = .clip(nextFrameAt: lastTickMs + Int(ceil(remaining)))
++        } else if overlayDeadlineMs != nil || statusDeadlineMs != nil {
++            next = .deadlines
++        } else {
++            next = nil
++        }
++        guard next != animationCadence || (next != nil && animTimer == nil) else { return }
+         animTimer?.invalidate()
+-        animTimer = Timer.scheduledTimer(withTimeInterval: animationInterval, repeats: true) { [weak self] _ in
++        animTimer = nil
++        animationCadence = next
++        guard let next = next else { return }
++
++        let interval: TimeInterval
++        let tolerance: TimeInterval
++        let repeats: Bool
++        switch next {
++        case .motion:
++            (interval, tolerance, repeats) = (0.016, 0.002, true)
++        case .deadlines:
++            (interval, tolerance, repeats) = (0.05, 0.01, true)
++        case let .clip(nextFrameAt):
++            interval = Double(max(1, nextFrameAt - Self.nowMs())) / 1000
++            tolerance = min(0.004, interval * 0.1)
++            repeats = false
++        }
++        let timer = Timer(timeInterval: interval, repeats: repeats) { [weak self] _ in
++            if !repeats { self?.animTimer = nil }
+             self?.tick()
+         }
++        timer.tolerance = tolerance
++        RunLoop.main.add(timer, forMode: .default)
++        animTimer = timer
+     }
+ 
+     private func startTimers() {
+-        if animTimer == nil { restartAnimTimer() }
++        guard !userHidden, !screenInactive, !quitting else { return }
++        syncAnimTimer()
+         if keepFrontTimer == nil {
+-            keepFrontTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
++            keepFrontTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+                 self?.keepFront()
+             }
+-            keepFrontTimer?.tolerance = 0.5
+-        }
+-        // 30 Hz is enough to hand a click to the application below without
+-        // making the user wait.
++            keepFrontTimer?.tolerance = 2
++        }
+         if clickThroughTimer == nil {
+-            clickThroughTimer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self] _ in
++            clickThroughTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                 self?.updateClickThrough()
+             }
+-            clickThroughTimer?.tolerance = 0.01
+-        }
++            clickThroughTimer?.tolerance = 0.05
++            let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged,
++                                               .otherMouseDragged, .leftMouseUp, .rightMouseUp]
++            globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
++                self?.updateClickThrough()
++            }
++            localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
++                self?.updateClickThrough()
++                return event
++            }
++        }
++    }
++
++    private func stopTimers() {
++        animTimer?.invalidate()
++        animTimer = nil
++        animationCadence = nil
++        keepFrontTimer?.invalidate()
++        keepFrontTimer = nil
++        clickThroughTimer?.invalidate()
++        clickThroughTimer = nil
++        if let monitor = globalMouseMonitor { NSEvent.removeMonitor(monitor) }
++        if let monitor = localMouseMonitor { NSEvent.removeMonitor(monitor) }
++        globalMouseMonitor = nil
++        localMouseMonitor = nil
++        lastClickThroughState = nil
++        frameCache.cancelPrefetch()
++        prefetchContext = nil
+     }
+ 
+     /// AppKit routes a click to this panel before it ever reaches the view
+@@ -702,7 +763,7 @@
+     /// (issue #92). Drags and the context menu keep the panel interactive.
+     private func updateClickThrough(force: Bool = false) {
+         guard let panel = panel, let contentView = contentView else { return }
+-        guard !quitting, panel.isVisible, !dragging, !menuOpen else {
++        guard !quitting, !userHidden, !screenInactive, panel.isVisible, !dragging, !menuOpen else {
+             setClickThrough(false)
+             lastClickThroughState = nil
+             return
+@@ -713,16 +774,14 @@
+         // started on the app below must not lose its mouse-up to this panel.
+         guard NSEvent.pressedMouseButtons == 0 else { return }
+         let mouse = NSEvent.mouseLocation
+-        let isBubble = bubbleVisible()
+-        let bSize = isBubble ? bubbleSize() : .zero
++        let bubble = lastBubbleRenderKey?.rect
+         let current = ClickThroughState(mouse: mouse, panelFrame: panel.frame, petX: petX, petY: petY,
+-                                        bubbleVisible: isBubble, bubbleSize: bSize, dockEdge: dockEdge)
++                                        bubbleRect: bubble, dockEdge: dockEdge)
+         if !force && lastClickThroughState == current { return }
+         lastClickThroughState = current
+ 
+         let windowPoint = panel.convertPoint(fromScreen: mouse)
+         let viewPoint = contentView.convert(windowPoint, from: nil)
+-        let bubble = isBubble ? bubbleRect() : nil
+         setClickThrough(!PetGeometry.isInteractive(viewPoint, pet: petRect(), bubble: bubble))
+     }
+ 
+@@ -732,67 +791,54 @@
+     }
+ 
+     private func keepFront() {
+-        guard let panel = panel, !quitting else { return }
+-        // "本次隐藏" is a user decision: re-asserting the level here would
+-        // order the panel back in ~2 s later. Stay hidden until relaunch.
+-        guard !userHidden else { return }
+-        // Re-assert every 2 s: other apps or full-screen transitions can reset
+-        // the level/collection behavior, which would hide the pet.
+-        panel.level = .floating
+-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
++        guard let panel = panel, !quitting, !userHidden, !screenInactive else { return }
++        let behavior: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
++        if panel.level != .floating { panel.level = .floating }
++        if panel.collectionBehavior != behavior { panel.collectionBehavior = behavior }
+         panel.orderFrontRegardless()
+     }
+ 
+     private func tick() {
+         let now = Self.nowMs()
+-        let previousNow = lastTickMs
+         let elapsed = max(0, now - lastTickMs)
+         lastTickMs = now
+-        let previousFrame = model.frame
+-        let previousClip = model.activeClipName
++        let previousIndex = model.frameIndex
++        let wasHeld = model.held
+         let previousTilt = tilt
+-        let wasBubbleVisible = lastTickBubbleVisible
+-        // The daemon decides what follows each pass; report it. A docked pet
+-        // holds still.
+-        if dockEdge == nil || dockEngaged, let ended = model.advance(elapsedMs: reducedMotion ? 0 : Int((Double(elapsed) * playbackSpeed).rounded())) {
+-            report("pass", ["clip": ended])
+-        }
+-        easeTilt()
+-        syncFrameTransition(previousFrame: previousFrame, previousClip: previousClip)
+-        let moving = advanceFling(elapsedMs: elapsed) || advanceWalk(elapsedMs: elapsed) || squashActive()
+-        var overlayExpired = false
++        let wasFading = fadeFromFrame != nil
++        let hadMotion = isAnimatingMotion
++        if isClipAdvancing {
++            let frameTime = Double(elapsed) * playbackSpeed + frameTimeRemainder
++            let wholeMs = Int(frameTime)
++            frameTimeRemainder = frameTime - Double(wholeMs)
++            if let ended = model.advance(elapsedMs: wholeMs) { report("pass", ["clip": ended]) }
++        }
++        var moving = false
++        if hadMotion {
++            easeTilt()
++            if wasFading && CACurrentMediaTime() - fadeStarted >= fadeDuration { fadeFromFrame = nil }
++            moving = advanceFling(elapsedMs: elapsed) || advanceWalk(elapsedMs: elapsed) || squashActive()
++        }
++        var expired = false
+         if let deadline = overlayDeadlineMs, now >= deadline {
+             clearOverlay()
+-            overlayExpired = true
+-        }
+-        // A status card can expire purely with time; the message-driven
+-        // redraws cannot see that, so remember the tick it happens on.
+-        var statusExpired = false
+-        if let deadline = statusDeadlineMs, previousNow < deadline, now >= deadline {
+-            statusExpired = true
+-        }
+-        if animTimer?.timeInterval != animationInterval {
+-            startAnimTimer()
+-        }
+-        let isBubbleVisible = bubbleVisible()
+-        lastTickBubbleVisible = isBubbleVisible
+-        if overlayExpired || statusExpired || isBubbleVisible != wasBubbleVisible {
++            expired = true
++        }
++        if let deadline = statusDeadlineMs, now >= deadline {
++            statusDeadlineMs = nil
++            statusMessage = "" // Keep the status state (including the SAY gate), but do not revive its expired card.
++            expired = true
++        }
++        if expired {
+             refreshBubbleLayout()
+-        }
+-        // Repaint only when something visible changed. A static (or docked,
+-        // or reduced-motion) pet must not be redrawn at the animation poll
+-        // rate, which used to be ~71 Hz.
+-        let repaint = model.frame != previousFrame
+-            || model.activeClipName != previousClip
+-            || tilt != previousTilt
+-            || fadeFromFrame != nil
+-            || moving
+-            || overlayExpired
+-            || statusExpired
+-            || isBubbleVisible != wasBubbleVisible
+-        if repaint {
+-            contentView?.needsDisplay = true
+-        }
++            syncBubbleView()
++            updateClickThrough()
++        }
++        if model.frameIndex != previousIndex || model.held != wasHeld
++            || tilt != previousTilt || wasFading || moving {
++            syncPetLayer()
++        }
++        syncAnimTimer()
+     }
+ 
+     /// Move a thrown pet one tick; report the drop once it lands.
+@@ -815,6 +861,7 @@
+         reportDrop()
+         saveLayout()
+         updateClickThrough(force: true)
++        syncAnimTimer()
+     }
+ 
+     /// Catching a thrown pet lands it where it is.
+@@ -846,8 +893,8 @@
+         } else {
+             syncFrameTransition(previousFrame: previousFrame, previousClip: previousClip)
+         }
+-        lastTickMs = Self.nowMs()
+-        contentView?.needsDisplay = true
++        frameTimeRemainder = 0
++        syncAnimTimer(resetClock: true)
+     }
+ 
+     private func easeTilt() {
+@@ -872,8 +919,7 @@
+                 fadeFromFrame = nil
+                 placeDocked()
+                 saveLayout()
+-                updateClickThrough(force: true)
+-                contentView?.needsDisplay = true
++                syncPresentation()
+             }
+             return
+         }
+@@ -910,8 +956,7 @@
+             }
+         }
+         saveLayout()
+-        updateClickThrough(force: true)
+-        contentView?.needsDisplay = true
++        syncPresentation()
+     }
+ 
+     private func currentScreen() -> NSScreen? {
+@@ -958,7 +1003,7 @@
+ 
+     /// Tell the daemon about input; it answers with clips and lines.
+     private func report(_ kind: String, _ payload: [String: Any]) {
+-        var message: [String: Any] = ["protocolVersion": 1, "kind": kind, "timestamp": Self.nowMs()]
++        var message: [String: Any] = ["protocolVersion": 1, "kind": kind, "timestamp": Self.epochMs()]
+         message.merge(payload) { _, new in new }
+         ProtocolIO.shared.write(message)
+     }
+@@ -998,7 +1043,7 @@
+         lastDragSample = nil
+         dragSamples = []
+         report("input", ["type": "drag-start"])
+-        contentView?.needsDisplay = true
++        syncPresentation()
+     }
+ 
+     func updateDrag() {
+@@ -1017,7 +1062,7 @@
+         lastDragSample = (petX, now)
+         dragSamples = dragSamples.filter { now - $0.time <= Self.dragSampleKeep }
+             + [PetMotion.Sample(point: CGPoint(x: petX, y: petY), time: now)]
+-        contentView?.needsDisplay = true
++        syncPresentation()
+     }
+ 
+     func endDrag() {
+@@ -1043,19 +1088,18 @@
+         }
+         if let velocity = velocity {
+             fling = PetMotion.Fling(position: CGPoint(x: petX, y: petY), velocity: velocity)
+-            contentView?.needsDisplay = true
++            syncPresentation()
+             return
+         }
+         if dropGravity && !reducedMotion && !fired {
+             // 静止放手下落: fall to the floor without bouncing.
+             fling = PetMotion.Fling(position: CGPoint(x: petX, y: petY), velocity: .zero, bouncy: false)
+-            contentView?.needsDisplay = true
++            syncPresentation()
+             return
+         }
+         reportDrop()
+         saveLayout()
+-        updateClickThrough(force: true)
+-        contentView?.needsDisplay = true
++        syncPresentation()
+     }
+ 
+     /// Report a drop by a screen side; the daemon decides whether to dock.
+@@ -1085,6 +1129,7 @@
+         }
+         if !reducedMotion { squashStartedAt = CACurrentMediaTime() }
+         report("input", ["type": "click", "region": region])
++        syncAnimTimer()
+     }
+ 
+     /// Show a line; ordinary chatter waits for an idle pet.
+@@ -1103,7 +1148,7 @@
+         report("input", ["type": "action", "clip": entry[0], "line": entry[1]])
+     }
+ 
+-    private func actionMenuGroups() -> [(label: String, items: [(label: String, clip: String, line: String)])] {
++    private static func parseActionMenuGroups(_ manifest: [String: Any]) -> [ActionGroup] {
+         let groups = (manifest["actionMenu"] as? [[String: Any]] ?? []).compactMap { group -> (label: String, items: [(label: String, clip: String, line: String)])? in
+             let items = (group["items"] as? [[String]] ?? []).compactMap { item -> (label: String, clip: String, line: String)? in
+                 item.count == 3 ? (label: item[0], clip: item[1], line: item[2]) : nil
+@@ -1161,7 +1206,7 @@
+         menu.addItem(bubbleItem)
+ 
+         let actionMenu = NSMenu(title: "动作")
+-        for group in actionMenuGroups() {
++        for group in parsedActionMenuGroups {
+             let target: NSMenu
+             if group.label.isEmpty {
+                 target = actionMenu
+@@ -1277,15 +1322,15 @@
+ 
+     private func setReducedMotion(_ enabled: Bool) {
+         reducedMotion = enabled
+-        restartAnimTimer()
+         if enabled { fadeFromFrame = nil }
++        syncAnimTimer(resetClock: true)
+     }
+ 
+     @objc private func toggleReducedMotion(_ sender: NSMenuItem) {
+         setReducedMotion(sender.state == .off)
+         saveLayout()
+         reportSettings(["reducedMotion": reducedMotion])
+-        contentView?.needsDisplay = true
++        syncPresentation()
+     }
+ 
+     @objc private func dismissErrors(_ sender: Any?) {
+@@ -1299,7 +1344,7 @@
+         FileHandle.standardError.write(Data("Unable to open the configured DSH client\n".utf8))
+         showOverlay("无法打开 DSH", "请确认 DSH 已安装、打开地址设置正确", "ERROR", 4000)
+         refreshBubbleLayout()
+-        contentView?.needsDisplay = true
++        syncPresentation()
+     }
+ 
+     @objc private func accessibilityPermission(_ sender: Any?) {
+@@ -1307,15 +1352,10 @@
+     }
+ 
+     @objc private func hidePet(_ sender: Any?) {
+-        // "本次隐藏" must stay hidden until the app is relaunched. The 2 s
+-        // keepFront timer re-asserts the panel otherwise; the flag stops it.
+         userHidden = true
+-        animTimer?.invalidate()
+-        animTimer = nil
+-        clickThroughTimer?.invalidate()
+-        clickThroughTimer = nil
+-        lastClickThroughState = nil
++        stopTimers()
+         panel?.orderOut(nil)
++        reportSettings(["hidden": true])
+     }
+ 
+     @objc private func quitFromMenu(_ sender: Any?) {
+@@ -1339,7 +1379,6 @@
+         case "tasks":
+             tasks = (message["tasks"] as? [[String: Any]]) ?? []
+             resizeAndReposition()
+-            contentView?.needsDisplay = true
+         case "config":
+             applyConfig(message)
+         case "say":
+@@ -1353,13 +1392,13 @@
+         case "balance":
+             balanceSummary = String((message["summary"] as? String ?? "").prefix(200))
+             resizeAndReposition()
+-            contentView?.needsDisplay = true
+         default:
+             break
+         }
+         // A pulse updates its underlying status and overlay together; only
+         // resize after the whole message, never for the intermediate status.
+         refreshBubbleLayout()
++        syncPresentation()
+         maybeSaveSnapshot()
+     }
+ 
+@@ -1381,7 +1420,6 @@
+             state,
+             Self.persistentStates.contains(state) ? nil : 4200
+         )
+-        contentView?.needsDisplay = true
+     }
+ 
+     private func handlePulse(_ message: [String: Any]) {
+@@ -1404,7 +1442,6 @@
+         if state == "SUCCESS" || state == "ERROR" {
+             notifyAlert(state, detail: Self.stringValue(message["detail"]))
+         }
+-        contentView?.needsDisplay = true
+     }
+ 
+     private func handleTask(_ message: [String: Any]) {
+@@ -1415,7 +1452,6 @@
+             statusState,
+             Self.persistentStates.contains(statusState) ? nil : 6000
+         )
+-        contentView?.needsDisplay = true
+     }
+ 
+     private func applyConfig(_ message: [String: Any]) {
+@@ -1470,7 +1506,7 @@
+         }
+         if let value = Self.doubleValue(message["playbackSpeed"]), Self.playbackSpeeds.contains(value) {
+             playbackSpeed = value
+-            restartAnimTimer()
++            syncAnimTimer(resetClock: true)
+         }
+         if let value = message["throwStrength"] as? String, PetMotion.throwStrengthCaps[value] != nil {
+             throwStrength = value
+@@ -1503,8 +1539,7 @@
+ 
+     /// Walk across the desktop while `clip` loops; say when done.
+     private func startWalk(_ clip: String?) {
+-        let moves = manifest["moveClips"] as? [String: Any]
+-        guard let clip = clip, let source = moves?[clip] as? [String: Any], let frames = model.clips[clip],
++        guard let clip = clip, let source = parsedMoveClips[clip], let frames = model.clips[clip],
+               !noMove, !reducedMotion, !dragging, fling == nil, dockEdge == nil else {
+             report("input", ["type": "walk-end"])
+             return
+@@ -1513,7 +1548,7 @@
+         let plan = PetMotion.planWalk(
+             centerX: petX + petWidth / 2, left: screen.minX, right: screen.maxX,
+             halfWidth: petWidth * Self.walkBodyShare / 2, scale: CGFloat(scale),
+-            stride: CGFloat(Self.doubleValue(source["stride"]) ?? 120),
++            stride: source.stride,
+             pick: Double.random(in: 0..<1), reach: Double.random(in: 0...1)
+         )
+         guard let plan = plan else {
+@@ -1522,12 +1557,12 @@
+         }
+         walk = Walk(
+             clip: clip, startX: petX, distance: plan.direction * plan.distance, loops: plan.loops,
+-            curve: (source["curve"] as? [Any] ?? []).compactMap { Self.doubleValue($0) },
++            curve: source.curve,
+             durationMs: Double(plan.loops * frames.frames.count * frames.frameMs) / playbackSpeed
+         )
+         // The walking clips face left; walking right mirrors the pet.
+         facingRight = plan.direction > 0
+-        contentView?.needsDisplay = true
++        syncPresentation()
+     }
+ 
+     private func advanceWalk(elapsedMs: Int) -> Bool {
+@@ -1547,7 +1582,7 @@
+         walk = nil
+         facingRight = false
+         saveLayout()
+-        contentView?.needsDisplay = true
++        syncPresentation()
+         if finished { report("input", ["type": "walk-end"]) }
+     }
+ 
+@@ -1567,14 +1602,14 @@
+             slingshotCursor = cursor
+             slingshotPull = .zero
+         }
+-        contentView?.needsDisplay = true
++        syncPresentation()
+         return aiming
+     }
+ 
+     func updateSlingshot(cursor: CGPoint) {
+         guard let anchor = slingshotCursor else { return }
+         slingshotPull = PetMotion.slingshotPull(from: anchor, to: cursor, scale: CGFloat(scale))
+-        contentView?.needsDisplay = true
++        syncPresentation()
+     }
+ 
+     /// Esc while aiming: the pet stays where aiming began.
+@@ -1594,15 +1629,18 @@
+         guard !quitting else { return }
+         quitting = true
+         saveLayout()
+-        animTimer?.invalidate()
+-        keepFrontTimer?.invalidate()
+-        clickThroughTimer?.invalidate()
++        stopTimers()
++        NotificationCenter.default.removeObserver(self)
++        workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
++        workspaceObservers.removeAll()
++        screenLockObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
++        screenLockObservers.removeAll()
+         if reportClosed {
+             ProtocolIO.shared.write([
+                 "protocolVersion": 1,
+                 "kind": "closed",
+                 "reason": reason,
+-                "timestamp": Self.nowMs(),
++                "timestamp": Self.epochMs(),
+             ])
+         }
+         panel?.close()
+@@ -1719,86 +1757,118 @@
+         deliverWithOriginalIcon()
+     }
+ 
+-    private func restartAnimTimer() {
+-        lastTickMs = Self.nowMs()
+-        startAnimTimer()
+-    }
+-
+-    // MARK: - Drawing
+-
+-    func drawPet(in view: NSView) {
+-        guard let image = frameImage(for: model.frame) else { return }
+-        var fadeAlpha: CGFloat = 1
+-        var fadeImage: NSImage?
+-        if let fromFrame = fadeFromFrame, let fromImage = frameImage(for: fromFrame) {
+-            let elapsed = CACurrentMediaTime() - fadeStarted
+-            if elapsed < fadeDuration {
+-                fadeAlpha = min(1, pow(CGFloat(elapsed / fadeDuration), 0.7))
+-                fadeImage = fromImage
+-            } else {
+-                fadeFromFrame = nil
++    // MARK: - Rendering
++
++    private func syncPresentation(forceBubble: Bool = false) {
++        guard !screenInactive, !userHidden, !quitting else { return }
++        syncPetLayer()
++        syncBubbleView(force: forceBubble)
++        updateClickThrough()
++        syncAnimTimer()
++    }
++
++    private func syncPetLayer() {
++        guard let view = contentView, !screenInactive, !userHidden, !quitting else { return }
++        let contentsScale = panel?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
++        let largest = max(maxClipWidth, maxFrameWidth, maxFrameHeight)
++        let target = largest * min(1, scale * pixelScale * contentsScale)
++        let context = PrefetchContext(clip: model.activeClipName, targetMaxPixelSize: target, advancing: isClipAdvancing)
++        if prefetchContext != context {
++            frameCache.cancelPrefetch()
++            prefetchContext = context
++            prefetchedFrameIndex = nil
++        }
++        let decoded = frameCache.frame(model.frame, targetMaxPixelSize: target)
++        if context.advancing && prefetchedFrameIndex != model.frameIndex {
++            prefetchedFrameIndex = model.frameIndex
++            let frames = model.activeClip.frames
++            let nextFrames = (1...3).compactMap { offset -> String? in
++                let index = model.frameIndex + offset
++                if index < frames.count { return frames[index] }
++                return model.loop ? frames[index % frames.count] : nil
+             }
++            frameCache.prefetch(nextFrames, targetMaxPixelSize: target)
++        }
++        var opacity: Float = 1
++        var fadeDecoded: DecodedFrame?
++        if decoded != nil, let from = fadeFromFrame, let image = frameCache.frame(from, targetMaxPixelSize: target) {
++            let progress = (CACurrentMediaTime() - fadeStarted) / fadeDuration
++            opacity = Float(min(1, pow(progress, 0.7)))
++            fadeDecoded = image
+         }
+ 
+         let pet = petRect()
+-        let drawWidth = pet.width
+-        let drawHeight = pet.height
+-        let x = pet.minX
+-        let y = pet.minY
+-        let centerX = x + drawWidth / 2
+-        let centerY = y + drawHeight / 2
+-
+-        func draw(_ img: NSImage, alpha: CGFloat) {
+-            NSGraphicsContext.saveGraphicsState()
+-            guard let ctx = NSGraphicsContext.current?.cgContext else {
+-                NSGraphicsContext.restoreGraphicsState()
++        let angle = PetGeometry.dockAngle(edge: dockEdge, engaged: dockEngaged) + tilt
++        var transform = CGAffineTransform(rotationAngle: angle * .pi / 180)
++        if let started = squashStartedAt, let squash = PetMotion.squash(elapsedMs: (CACurrentMediaTime() - started) * 1000) {
++            // In flipped view coordinates, +y is down: squash about the feet.
++            transform = transform.translatedBy(x: 0, y: pet.height / 2)
++                .scaledBy(x: squash.x, y: squash.y).translatedBy(x: 0, y: -pet.height / 2)
++        }
++        if facingRight { transform = transform.scaledBy(x: -1, y: 1) }
++        if aiming {
++            let stretch = PetMotion.slingshotStretch(slingshotPull, scale: CGFloat(scale))
++            transform = transform.scaledBy(x: stretch.x, y: stretch.y)
++        }
++        let layerTransform = CATransform3DMakeAffineTransform(transform)
++        CATransaction.begin()
++        CATransaction.setDisableActions(true)
++        defer { CATransaction.commit() }
++        func update(_ layer: CALayer, _ frame: DecodedFrame?, opacity: Float) {
++            guard let frame = frame else {
++                layer.isHidden = true
++                layer.contents = nil
+                 return
+             }
+-            ctx.saveGState()
+-            // Frames are drawn larger than their pixels on Retina screens;
+-            // high-quality filtering keeps the line art from turning jagged.
+-            ctx.interpolationQuality = .high
+-            ctx.translateBy(x: centerX, y: centerY)
+-            // The view is flipped, so a positive angle turns clockwise.
+-            let angle = PetGeometry.dockAngle(edge: dockEdge, engaged: dockEngaged) + tilt
+-            if angle != 0 { ctx.rotate(by: angle * .pi / 180) }
+-            if let started = squashStartedAt, let squash = PetMotion.squash(elapsedMs: (CACurrentMediaTime() - started) * 1000) {
+-                // Squash about the feet (the view is flipped: down is +y) so
+-                // the pet stays on the ground.
+-                ctx.translateBy(x: 0, y: drawHeight / 2)
+-                ctx.scaleBy(x: squash.x, y: squash.y)
+-                ctx.translateBy(x: 0, y: -drawHeight / 2)
+-            }
+-            if facingRight {
+-                // The clips face left; mirror about the pet's centre.
+-                ctx.scaleBy(x: -1, y: 1)
+-            }
+-            if aiming {
+-                // Stretch about the pet's centre along the pull.
+-                let stretch = PetMotion.slingshotStretch(slingshotPull, scale: CGFloat(scale))
+-                ctx.scaleBy(x: stretch.x, y: stretch.y)
+-            }
+-            // The content view is flipped (top-left origin). NSImage drawing
+-            // does not compensate for a flipped context, which would render
+-            // the pet vertically mirrored. Mirror about the image's own
+-            // center so it draws right-side up while staying in place.
+-            ctx.scaleBy(x: 1, y: -1)
+-            // Wide clips keep the pet's scale and centre; only their width differs.
+-            let width = img.size.width * drawWidth / maxFrameWidth
+-            img.draw(
+-                in: NSRect(x: -width / 2, y: -drawHeight / 2, width: width, height: drawHeight),
+-                from: NSRect(origin: .zero, size: img.size),
+-                operation: .sourceOver,
+-                fraction: alpha
+-            )
+-            ctx.restoreGState()
+-            NSGraphicsContext.restoreGraphicsState()
+-        }
+-
+-        if fadeAlpha < 1, let fadeImage = fadeImage {
+-            draw(fadeImage, alpha: 1)
+-        }
+-        draw(image, alpha: fadeAlpha)
++            layer.isHidden = false
++            // CGImage contents are already upright in the flipped PetView.
++            if (layer.contents as AnyObject?) !== frame.cgImage { layer.contents = frame.cgImage }
++            layer.bounds = CGRect(x: 0, y: 0, width: frame.sourceSize.width * pet.width / maxFrameWidth, height: pet.height)
++            layer.position = CGPoint(x: pet.midX, y: pet.midY)
++            layer.contentsScale = contentsScale
++            layer.opacity = opacity
++            layer.transform = layerTransform
++        }
++        update(view.fadeLayer, fadeDecoded, opacity: 1)
++        update(view.petLayer, decoded, opacity: opacity)
++    }
++
++    private struct BubbleRenderKey: Equatable {
++        struct TaskRow: Equatable {
++            let state: String
++            let line: String
++        }
++        let visible: Bool
++        let rect: NSRect?
++        let petMidX: CGFloat
++        let title: String?
++        let detail: String?
++        let footer: String
++        let bubbleScale: Double
++        let tasksCount: Int
++        let tasksSignature: [TaskRow]
++        let boundsSize: NSSize
++    }
++    private var lastBubbleRenderKey: BubbleRenderKey?
++
++    private func syncBubbleView(force: Bool = false) {
++        guard let view = contentView, !screenInactive, !userHidden, !quitting else { return }
++        let visible = bubbleVisible()
++        let rect = visible ? bubbleRect() : .zero
++        let drawsCard = rect.width > 0 && rect.height > 0
++        let content = drawsCard ? bubbleContent() : nil
++        let rows: [BubbleRenderKey.TaskRow] = drawsCard && tasks.count >= 2 ? tasks.prefix(3).map { task in
++            let state = Self.stringValue(task["state"]) ?? "IDLE"
++            return BubbleRenderKey.TaskRow(state: state, line: TaskCard.line(stateLabel: Self.labels[state] ?? state, task: task))
++        } : []
++        let key = BubbleRenderKey(visible: visible, rect: drawsCard ? rect : nil,
++                                  petMidX: drawsCard ? petRect().midX : 0,
++                                  title: content?.title, detail: content?.detail, footer: drawsCard ? balanceSummary : "",
++                                  bubbleScale: drawsCard ? bubbleScale : 0, tasksCount: rows.isEmpty ? 0 : tasks.count,
++                                  tasksSignature: rows, boundsSize: view.bounds.size)
++        guard force || lastBubbleRenderKey != key else { return }
++        lastBubbleRenderKey = key
++        view.bubbleView.needsDisplay = true
+     }
+ 
+     func drawCard(in view: NSView) {
+@@ -1923,12 +1993,23 @@
+         snapshotSaved = true
+         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+             guard let self = self, let view = self.contentView else { return }
+-            if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+-                view.cacheDisplay(in: view.bounds, to: rep)
+-                if let data = rep.representation(using: .png, properties: [:]) {
+-                    try? data.write(to: snapshotURL)
+-                }
+-            }
++            view.layoutSubtreeIfNeeded()
++            view.displayIfNeeded()
++            guard let layer = view.layer else { return }
++            let scale = view.window?.backingScaleFactor ?? 1
++            let bounds = view.bounds
++            guard let context = CGContext(data: nil, width: Int(ceil(bounds.width * scale)),
++                                          height: Int(ceil(bounds.height * scale)), bitsPerComponent: 8,
++                                          bytesPerRow: 0, space: PetFrameCache.colorSpace,
++                                          bitmapInfo: PetFrameCache.bitmapInfo) else { return }
++            // CALayer renders in the flipped view's coordinates, whereas a
++            // bitmap context starts at the lower left.
++            context.translateBy(x: 0, y: CGFloat(context.height))
++            context.scaleBy(x: scale, y: -scale)
++            layer.render(in: context)
++            guard let image = context.makeImage(),
++                  let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { return }
++            try? data.write(to: snapshotURL)
+         }
+     }
+ 
+@@ -1975,6 +2056,10 @@
+     }
+ 
+     private static func nowMs() -> Int {
++        Int(CACurrentMediaTime() * 1000)
++    }
++
++    private static func epochMs() -> Int {
+         Int(Date().timeIntervalSince1970 * 1000)
+     }
+ 
+@@ -1982,7 +2067,7 @@
+         ProtocolIO.shared.write([
+             "protocolVersion": 1,
+             "kind": "settings",
+-            "timestamp": Self.nowMs(),
++            "timestamp": Self.epochMs(),
+         ].merging(values) { _, new in new })
+     }
+ 
+--- /dev/null
++++ b/native/macos/Sources/PetFrameCache.swift
+@@ -0,0 +1,160 @@
++import CoreGraphics
++import Foundation
++import ImageIO
++
++struct DecodedFrame {
++    let cgImage: CGImage
++    let sourceSize: CGSize
++}
++
++/// Shared by the main-thread fallback and one serial, coalescing lookahead
++/// worker. Never hold the lock during file I/O or image decoding.
++final class PetFrameCache {
++    private struct Key: Hashable {
++        let frame: String
++        let targetMaxPixelSize: CGFloat
++    }
++
++    private let assetRoot: URL
++    private let maxSourceDimension: Int
++    private let sheetImage: CGImage?
++    private let sheetCell: CGSize
++    private let lock = NSLock()
++    private let queue = DispatchQueue(label: "dafeiyu.frame-decode", qos: .userInitiated)
++    private var generation = 0
++    private var pending: (generation: Int, keys: [Key])?
++    private var workerRunning = false
++    private var decoded: [Key: DecodedFrame] = [:]
++    private var decodedOrder: [Key] = []
++    private static let decodedFrameLimit = 32
++    private var frameBytes: [String: Data] = [:]
++    private var frameBytesOrder: [String] = []
++    private var frameBytesTotal = 0
++    private static let compressedFrameCacheBytes = 16 * 1024 * 1024
++    static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
++    static let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
++
++    init(assetRoot: URL, maxSourceDimension: Int, sheetURL: URL?, sheetCell: CGSize) {
++        self.assetRoot = assetRoot
++        self.maxSourceDimension = max(1, maxSourceDimension)
++        self.sheetCell = sheetCell
++        sheetImage = sheetURL.flatMap { url in
++            CGImageSourceCreateWithURL(url as CFURL, nil).flatMap {
++                CGImageSourceCreateImageAtIndex($0, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
++            }
++        }
++    }
++
++    func cancelPrefetch() {
++        lock.withLock {
++            generation &+= 1
++            pending = nil
++        }
++    }
++
++    func prefetch(_ frames: [String], targetMaxPixelSize: CGFloat) {
++        let startWorker = lock.withLock {
++            let missing = frames.map { Key(frame: $0, targetMaxPixelSize: targetMaxPixelSize) }
++                .filter { decoded[$0] == nil }
++            pending = missing.isEmpty ? nil : (generation, missing)
++            guard pending != nil, !workerRunning else { return false }
++            workerRunning = true
++            return true
++        }
++        if startWorker { queue.async { [weak self] in self?.decodePendingFrames() } }
++    }
++
++    private func decodePendingFrames() {
++        while let request = lock.withLock({ () -> (generation: Int, keys: [Key])? in
++            let request = pending
++            pending = nil
++            if request == nil { workerRunning = false }
++            return request
++        }) {
++            for key in request.keys {
++                guard lock.withLock({ generation == request.generation }) else { break }
++                _ = autoreleasepool { decodedFrame(key, generation: request.generation) }
++            }
++        }
++    }
++
++    func frame(_ frame: String, targetMaxPixelSize: CGFloat) -> DecodedFrame? {
++        guard !frame.isEmpty else { return nil }
++        return autoreleasepool { decodedFrame(Key(frame: frame, targetMaxPixelSize: targetMaxPixelSize)) }
++    }
++
++    private func decodedFrame(_ key: Key, generation expected: Int? = nil) -> DecodedFrame? {
++        if let cached = lock.withLock({ decoded[key] }) { return cached }
++        guard let image = decode(key) else { return nil }
++        return lock.withLock {
++            guard expected == nil || expected == generation else { return nil }
++            if let cached = decoded[key] { return cached }
++            if decodedOrder.count >= Self.decodedFrameLimit {
++                decoded.removeValue(forKey: decodedOrder.removeFirst())
++            }
++            decoded[key] = image
++            decodedOrder.append(key)
++            return image
++        }
++    }
++
++    private func compressedFrameBytes(for frame: String) -> Data? {
++        if let cached = lock.withLock({ frameBytes[frame] }) { return cached }
++        // Small WebP files are cheaper to read than to keep individually mapped.
++        guard let data = try? Data(contentsOf: assetRoot.appendingPathComponent(frame)) else { return nil }
++        guard data.count <= Self.compressedFrameCacheBytes else { return data }
++        return lock.withLock {
++            if let cached = frameBytes[frame] { return cached }
++            if frameBytesTotal + data.count > Self.compressedFrameCacheBytes {
++                let drop = max(1, frameBytesOrder.count / 8)
++                for evicted in frameBytesOrder.prefix(drop) {
++                    frameBytesTotal -= frameBytes.removeValue(forKey: evicted)?.count ?? 0
++                }
++                frameBytesOrder.removeFirst(min(drop, frameBytesOrder.count))
++                while frameBytesTotal + data.count > Self.compressedFrameCacheBytes {
++                    frameBytesTotal -= frameBytes.removeValue(forKey: frameBytesOrder.removeFirst())?.count ?? 0
++                }
++            }
++            frameBytes[frame] = data
++            frameBytesOrder.append(frame)
++            frameBytesTotal += data.count
++            return data
++        }
++    }
++
++    private func decode(_ key: Key) -> DecodedFrame? {
++        if let sheet = sheetImage {
++            let parts = key.frame.split(separator: ":")
++            guard parts.count >= 3, let column = Double(parts[1]), let row = Double(parts[2]),
++                  let cell = sheet.cropping(to: CGRect(x: column * sheetCell.width, y: row * sheetCell.height,
++                                                        width: sheetCell.width, height: sheetCell.height)) else { return nil }
++            return DecodedFrame(cgImage: cell, sourceSize: sheetCell)
++        }
++        guard let data = compressedFrameBytes(for: key.frame),
++              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
++              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
++              let width = properties[kCGImagePropertyPixelWidth] as? Int,
++              let height = properties[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0 else { return nil }
++        let maxDimension = max(width, height)
++        // The target is measured against the character's widest/tallest
++        // canvas, so narrower frames keep their proportional pixel size.
++        let limit = max(1, Int(ceil(CGFloat(maxDimension) * key.targetMaxPixelSize / CGFloat(maxSourceDimension))))
++        let image: CGImage?
++        if limit < maxDimension {
++            image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
++                kCGImageSourceCreateThumbnailFromImageAlways: true,
++                kCGImageSourceThumbnailMaxPixelSize: limit,
++            ] as CFDictionary)
++        } else {
++            image = CGImageSourceCreateImageAtIndex(source, 0, nil)
++        }
++        guard let image = image,
++              let context = CGContext(data: nil, width: image.width, height: image.height,
++                                      bitsPerComponent: 8, bytesPerRow: 0,
++                                      space: Self.colorSpace, bitmapInfo: Self.bitmapInfo) else { return nil }
++        context.setBlendMode(.copy)
++        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
++        guard let decoded = context.makeImage() else { return nil }
++        return DecodedFrame(cgImage: decoded, sourceSize: CGSize(width: width, height: height))
++    }
++}
+--- a/native/macos/Sources/PetView.swift
++++ b/native/macos/Sources/PetView.swift
+@@ -1,4 +1,5 @@
+ import AppKit
++import QuartzCore
+ 
+ /// The pet's window. AppKit keeps a window's top edge below the menu bar,
+ /// but the upper part of this window is transparent room for the bubble, so
+@@ -11,11 +12,49 @@
+     }
+ }
+ 
+-/// Content view: draws the pet + status card and handles mouse interactions.
++/// Content view: composites the pet + status card and handles mouse interactions.
+ /// Uses a flipped coordinate system (top-left origin) to match the original
+ /// Qt helper's drawing math.
+ final class PetView: NSView {
+-    weak var controller: PetController?
++    weak var controller: PetController? {
++        didSet { bubbleView.controller = controller }
++    }
++    let petLayer = CALayer()
++    let fadeLayer = CALayer()
++    let bubbleView = BubbleView(frame: .zero)
++
++    override init(frame: NSRect) {
++        super.init(frame: frame)
++        configureLayers()
++    }
++
++    required init?(coder: NSCoder) {
++        super.init(coder: coder)
++        configureLayers()
++    }
++
++    private func configureLayers() {
++        wantsLayer = true
++        layer?.isOpaque = false
++        layer?.contentsFormat = .RGBA8Uint
++        for sprite in [fadeLayer, petLayer] {
++            sprite.contentsFormat = .RGBA8Uint
++            sprite.isOpaque = false
++            sprite.magnificationFilter = .linear
++            sprite.minificationFilter = .trilinear
++            sprite.contentsGravity = .resize
++            layer?.addSublayer(sprite)
++        }
++        fadeLayer.isHidden = true
++
++        bubbleView.frame = bounds
++        bubbleView.autoresizingMask = [.width, .height]
++        addSubview(bubbleView, positioned: .above, relativeTo: nil)
++        bubbleView.wantsLayer = true
++        bubbleView.layer?.isOpaque = false
++        bubbleView.layer?.contentsFormat = .RGBA8Uint
++        bubbleView.layer?.zPosition = 1
++    }
+ 
+     /// Mouse-to-window grab offset, captured at mouseDown, used for 1:1 drag.
+     private var grabOffset: NSPoint?
+@@ -97,9 +136,15 @@
+         super.keyDown(with: event)
+     }
+ 
++}
++
++final class BubbleView: NSView {
++    weak var controller: PetController?
++    override var isFlipped: Bool { true }
++
++    override func hitTest(_ point: NSPoint) -> NSView? { nil }
++
+     override func draw(_ dirtyRect: NSRect) {
+-        guard let controller = controller else { return }
+-        controller.drawPet(in: self)
+-        controller.drawCard(in: self)
++        controller?.drawCard(in: self)
+     }
+ }
+--- a/native/macos/Sources/main.swift
++++ b/native/macos/Sources/main.swift
+@@ -95,9 +95,12 @@
+     }
+ }
+ 
+-guard let assets = locateAssets() else {
+-    FileHandle.standardError.write(Data("Unable to locate BigFish assets\n".utf8))
+-    exit(2)
++private func requireAssets() -> (manifest: [String: Any], assetRoot: URL) {
++    guard let assets = locateAssets() else {
++        FileHandle.standardError.write(Data("Unable to locate BigFish assets\n".utf8))
++        exit(2)
++    }
++    return assets
+ }
+ 
+ let app = NSApplication.shared
+@@ -105,9 +108,8 @@
+ 
+ let environment = ProcessInfo.processInfo.environment
+ let webuiURL = environment["DAFEIYU_WEBUI_URL"] ?? "http://127.0.0.1:3080/"
+-let model = ClipPlayer(manifest: assets.manifest)
+-
+ if headless {
++    _ = requireAssets()
+     ProtocolIO.shared.write([
+         "protocolVersion": 1,
+         "kind": "ready",
+@@ -140,15 +142,19 @@
+     exit(0)
+ }
+ 
+-let controller = PetController(
+-    model: model,
+-    manifest: assets.manifest,
+-    assetRoot: assets.assetRoot,
+-    layoutURL: PetLayout.defaultPath(),
+-    webuiURL: webuiURL,
+-    eventLogURL: eventLogURL,
+-    snapshotURL: snapshotURL
+-)
++// The parsed JSON is needed only while extracting the player/controller data.
++let controller: PetController = {
++    let assets = requireAssets()
++    return PetController(
++        model: ClipPlayer(manifest: assets.manifest),
++        manifest: assets.manifest,
++        assetRoot: assets.assetRoot,
++        layoutURL: PetLayout.defaultPath(),
++        webuiURL: webuiURL,
++        eventLogURL: eventLogURL,
++        snapshotURL: snapshotURL
++    )
++}()
+ controller.show()
+ 
+ ProtocolIO.shared.write([

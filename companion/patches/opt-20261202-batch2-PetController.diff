@@ -1,0 +1,211 @@
+--- before/PetController.swift
++++ after/PetController.swift
+@@ -112,6 +112,16 @@
+     private var animTimer: Timer?
+     private var keepFrontTimer: Timer?
+     private var clickThroughTimer: Timer?
++    private struct ClickThroughState: Equatable {
++        let mouse: NSPoint
++        let panelFrame: NSRect
++        let petX: CGFloat
++        let petY: CGFloat
++        let bubbleVisible: Bool
++        let bubbleSize: NSSize
++        let dockEdge: String?
++    }
++    private var lastClickThroughState: ClickThroughState?
+     /// A native menu runs its own tracking loop; keep the panel interactive
+     /// until it closes so the timer cannot steal the selection click.
+     private var menuOpen = false
+@@ -339,8 +349,24 @@
+ 
+     private var bubbleFontScale: CGFloat { CGFloat(bubbleScale) }
+ 
+-    /// Rounded display font: 上首软糖体 when it is installed, else SF Rounded.
++    private struct FontCacheKey: Hashable {
++        let sizeHundredths: Int
++        let weightRaw: Double
++    }
++    private var fontCache: [FontCacheKey: NSFont] = [:]
++
+     private func bubbleFont(size: CGFloat, weight: NSFont.Weight) -> NSFont {
++        let key = FontCacheKey(sizeHundredths: Int((size * 100).rounded()), weightRaw: Double(weight.rawValue))
++        if let cached = fontCache[key] { return cached }
++
++        let resolved = resolveBubbleFont(size: size, weight: weight)
++        if fontCache.count >= 48 { fontCache.removeAll() }
++        fontCache[key] = resolved
++        return resolved
++    }
++
++    /// Rounded display font: 上首软糖体 when it is installed, else SF Rounded.
++    private func resolveBubbleFont(size: CGFloat, weight: NSFont.Weight) -> NSFont {
+         for family in ["上首软糖体", "ShangShouRuanTangTi"] {
+             if let font = NSFontManager.shared.font(withFamily: family, traits: [], weight: 5, size: size) {
+                 return font
+@@ -509,7 +535,7 @@
+         guard let panel = panel else { return }
+         if dockEdge != nil {
+             placeDocked()
+-            updateClickThrough()
++            updateClickThrough(force: true)
+             contentView?.needsDisplay = true
+             return
+         }
+@@ -535,7 +561,7 @@
+         self.petY = position.y
+ 
+         panel.setFrameOrigin(NSPoint(x: windowX, y: windowY))
+-        updateClickThrough()
++        updateClickThrough(force: true)
+         contentView?.needsDisplay = true
+     }
+ 
+@@ -617,10 +643,11 @@
+     }
+ 
+     func show() {
+-        guard !isHeadless() else { return }
++        guard !isHeadless(), !userHidden, !quitting else { return }
++        startTimers()
+         panel?.orderFrontRegardless()
+         keepFront()
+-        updateClickThrough()
++        updateClickThrough(force: true)
+     }
+ 
+     @objc private func screenParametersChanged() {
+@@ -644,6 +671,7 @@
+     }
+ 
+     private func startAnimTimer() {
++        guard !userHidden, !quitting else { return }
+         animTimer?.invalidate()
+         animTimer = Timer.scheduledTimer(withTimeInterval: animationInterval, repeats: true) { [weak self] _ in
+             self?.tick()
+@@ -651,34 +679,50 @@
+     }
+ 
+     private func startTimers() {
+-        startAnimTimer()
+-        keepFrontTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+-            self?.keepFront()
++        if animTimer == nil { restartAnimTimer() }
++        if keepFrontTimer == nil {
++            keepFrontTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
++                self?.keepFront()
++            }
++            keepFrontTimer?.tolerance = 0.5
+         }
+         // 30 Hz is enough to hand a click to the application below without
+-        // making the user wait; it only compares a point against two rects.
+-        clickThroughTimer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self] _ in
+-            self?.updateClickThrough()
++        // making the user wait.
++        if clickThroughTimer == nil {
++            clickThroughTimer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self] _ in
++                self?.updateClickThrough()
++            }
++            clickThroughTimer?.tolerance = 0.01
+         }
+-        updateClickThrough()
+     }
+ 
+     /// AppKit routes a click to this panel before it ever reaches the view
+     /// hierarchy, so `hitTest` alone cannot pass a click to the app below.
+     /// Toggle `ignoresMouseEvents` instead, based on the real pointer position
+     /// (issue #92). Drags and the context menu keep the panel interactive.
+-    private func updateClickThrough() {
++    private func updateClickThrough(force: Bool = false) {
+         guard let panel = panel, let contentView = contentView else { return }
+         guard !quitting, panel.isVisible, !dragging, !menuOpen else {
+             setClickThrough(false)
++            lastClickThroughState = nil
+             return
+         }
++        // If a forced refresh happens during a press, recompute on release.
++        if force { lastClickThroughState = nil }
+         // Never flip the window between mouse-down and mouse-up: a click that
+         // started on the app below must not lose its mouse-up to this panel.
+         guard NSEvent.pressedMouseButtons == 0 else { return }
+-        let windowPoint = panel.convertPoint(fromScreen: NSEvent.mouseLocation)
++        let mouse = NSEvent.mouseLocation
++        let isBubble = bubbleVisible()
++        let bSize = isBubble ? bubbleSize() : .zero
++        let current = ClickThroughState(mouse: mouse, panelFrame: panel.frame, petX: petX, petY: petY,
++                                        bubbleVisible: isBubble, bubbleSize: bSize, dockEdge: dockEdge)
++        if !force && lastClickThroughState == current { return }
++        lastClickThroughState = current
++
++        let windowPoint = panel.convertPoint(fromScreen: mouse)
+         let viewPoint = contentView.convert(windowPoint, from: nil)
+-        let bubble = bubbleVisible() ? bubbleRect() : nil
++        let bubble = isBubble ? bubbleRect() : nil
+         setClickThrough(!PetGeometry.isInteractive(viewPoint, pet: petRect(), bubble: bubble))
+     }
+ 
+@@ -770,7 +814,7 @@
+         fling = nil
+         reportDrop()
+         saveLayout()
+-        updateClickThrough()
++        updateClickThrough(force: true)
+     }
+ 
+     /// Catching a thrown pet lands it where it is.
+@@ -828,7 +872,7 @@
+                 fadeFromFrame = nil
+                 placeDocked()
+                 saveLayout()
+-                updateClickThrough()
++                updateClickThrough(force: true)
+                 contentView?.needsDisplay = true
+             }
+             return
+@@ -866,7 +910,7 @@
+             }
+         }
+         saveLayout()
+-        updateClickThrough()
++        updateClickThrough(force: true)
+         contentView?.needsDisplay = true
+     }
+ 
+@@ -941,6 +985,7 @@
+         // The drag must keep receiving mouseDragged even when the pointer
+         // leaves the character rectangle.
+         setClickThrough(false)
++        lastClickThroughState = nil
+         fadeFromFrame = nil
+         // Remember where the pet sits inside the window when the drag starts.
+         // During the drag the window moves directly; without re-anchoring the
+@@ -1009,7 +1054,7 @@
+         }
+         reportDrop()
+         saveLayout()
+-        updateClickThrough()
++        updateClickThrough(force: true)
+         contentView?.needsDisplay = true
+     }
+ 
+@@ -1211,7 +1256,7 @@
+         menuOpen = true
+         defer {
+             menuOpen = false
+-            updateClickThrough()
++            updateClickThrough(force: true)
+         }
+         NSMenu.popUpContextMenu(menu, with: event, for: contentView)
+     }
+@@ -1265,6 +1310,11 @@
+         // "本次隐藏" must stay hidden until the app is relaunched. The 2 s
+         // keepFront timer re-asserts the panel otherwise; the flag stops it.
+         userHidden = true
++        animTimer?.invalidate()
++        animTimer = nil
++        clickThroughTimer?.invalidate()
++        clickThroughTimer = nil
++        lastClickThroughState = nil
+         panel?.orderOut(nil)
+     }
+ 
